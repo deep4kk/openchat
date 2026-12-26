@@ -105,6 +105,13 @@ const tap = (mid: string, p: string, from = "FAN", asPostback = false) =>
     }],
   });
 
+/** An ordinary DM: no button payload. */
+const say = (mid: string, text: string, from = "FAN") =>
+  handleWebhook({
+    object: "instagram",
+    entry: [{ id: "BIZ", time: 0, messaging: [{ sender: { id: from }, recipient: { id: "BIZ" }, timestamp: 0, message: { mid, text } }] }],
+  });
+
 /** Runs the queue as if the jitter delay had passed. */
 async function drain() {
   await db.run.updateMany({ where: { state: "QUEUED" }, data: { nextAttemptAt: new Date(0) } });
@@ -266,14 +273,35 @@ describe("follow gate", () => {
     assert.equal((await run("C1")).followGainedAt, null, "sent anyway, never followed");
   });
 
-  test("a typed reply works like the button", async () => {
+  test("ordinary messages from someone who hasn't tapped send nothing, and the button still works later", async () => {
+    await makeAutomation({ askToFollow: true });
+    await comment("C1", "link");
+    await drain();
+    const { id } = await run("C1");
+    take();
+
+    for (const [i, text] of ["hey, how are you?", "yes pls", "can you send me the link to your course?", "👍", ""].entries()) await say(`T${i}`, text);
+    assert.deepEqual(take(), []);
+    assert.equal((await run("C1")).state, "PRIVATE_REPLIED");
+
+    await tap("M1", tapPayload("GATE", id));
+    assert.equal((await run("C1")).state, "AWAITING_FOLLOW");
+    take();
+
+    // Same while the follow request is waiting.
+    await age(id);
+    await say("T9", "what do you sell?");
+    assert.deepEqual(take(), []);
+    const r = await run("C1");
+    assert.equal(r.state, "AWAITING_FOLLOW");
+    assert.equal(r.followAttempts, 1, "chatting doesn't use up follow attempts");
+  });
+
+  test("typing the button's label works like the button", async () => {
     await makeAutomation();
     await comment("C1", "link");
     await drain();
-    await handleWebhook({
-      object: "instagram",
-      entry: [{ id: "BIZ", time: 0, messaging: [{ sender: { id: "FAN" }, recipient: { id: "BIZ" }, timestamp: 0, message: { mid: "T1", text: "yes pls" } }] }],
-    });
+    await say("T1", '"send me the link"!');
     assert.equal((await run("C1")).state, "DELIVERED");
   });
 
@@ -313,7 +341,7 @@ describe("reply delay", () => {
 });
 
 describe("taps when Instagram uses a different ID in DMs than on the comment", () => {
-  test("the button tap still continues the run, and so does a typed reply afterwards", async () => {
+  test("the button tap still continues the run, and so does a typed button label afterwards", async () => {
     await makeAutomation({ askToFollow: true });
     await comment("C1", "link", { from: "COMMENT_ID_OF_FAN" });
     await drain();
@@ -329,13 +357,10 @@ describe("taps when Instagram uses a different ID in DMs than on the comment", (
     const ask = take();
     assert.deepEqual(ask.at(-1)?.to, { id: "DM_ID_OF_FAN" }, "the reply goes to the ID the tap came from");
 
-    // They follow, then type something instead of tapping the button: no run ID in that message.
+    // They follow, then type the button's label instead of tapping the button: no run ID in that message.
     follows = true;
     await age(r.id);
-    await handleWebhook({
-      object: "instagram",
-      entry: [{ id: "BIZ", time: 0, messaging: [{ sender: { id: "DM_ID_OF_FAN" }, recipient: { id: "BIZ" }, timestamp: 0, message: { mid: "m2", text: "done" } }] }],
-    });
+    await say("m2", "I’m following", "DM_ID_OF_FAN");
     after = await run("C1");
     assert.equal(after.state, "DELIVERED");
     assert.ok(after.followGainedAt, "counted as a follower gained");
@@ -561,5 +586,97 @@ describe("account safety", () => {
     const r = await run("C1");
     assert.equal(r.state, "FAILED");
     assert.match(r.error ?? "", /mock error 10/);
+  });
+});
+
+describe("comments that must not trigger anything", () => {
+  const raw = (value: object) =>
+    handleWebhook({ object: "instagram", entry: [{ id: "BIZ", time: 0, changes: [{ field: "comments", value: { media: { id: "REEL1" }, ...value } }] }] });
+
+  test("replies inside a comment thread, and our own comments under another ID", async () => {
+    await makeAutomation({ triggerType: "ANY_COMMENT", oncePerUser: false });
+    await raw({ id: "R1", text: "thanks!", parent_id: "C0", from: { id: "FAN", username: "fan" } });
+    await raw({ id: "R2", text: "Check your DMs", from: { id: "OTHER_ID", username: "MyBiz" } });
+    assert.equal(await db.run.count(), 0);
+  });
+
+  test("two comments from one person at the same moment get one DM", async () => {
+    await makeAutomation();
+    await comment("C1", "link");
+    // As if a second server had passed the once-per-person check before C1 was saved.
+    const { id: _id, ...first } = await run("C1");
+    await db.run.create({ data: { ...first, commentId: "C2" } });
+    await drain();
+    assert.equal(take().filter((s) => s.kind === "dm").length, 1);
+    assert.equal(await db.run.count(), 1);
+  });
+});
+
+describe("people still get their link", () => {
+  const start = async (over: Partial<typeof defaults> = {}) => {
+    await makeAutomation(over);
+    await comment("C1", "link");
+    await drain();
+    take();
+    return (await run("C1")).id;
+  };
+
+  test("a brief Instagram error after the tap is retried", async () => {
+    const id = await start();
+    failures = [{ match: "/me/messages", times: 1, status: 500, code: 2 }];
+    await tap("M1", tapPayload("GATE", id));
+    assert.equal((await run("C1")).state, "DELIVERED");
+    assert.equal(take().length, 1);
+  });
+
+  test("the button works even if the confirmation of the opening DM was lost", async () => {
+    for (const state of ["FAILED", "QUEUED", "SENDING"]) {
+      const id = await start({ askToFollow: true });
+      await db.run.update({ where: { id }, data: { state, privateRepliedAt: null } });
+      await tap(`M-${state}`, tapPayload("GATE", id));
+      assert.equal((await run("C1")).state, "AWAITING_FOLLOW", state);
+      take();
+      await drain();
+      assert.deepEqual(take(), [], "the opening DM is not sent again");
+      await db.automation.deleteMany();
+    }
+  });
+
+  test("following after the attempts ran out still gets the link; tapping without following stays silent", async () => {
+    const id = await start({ askToFollow: true, followMaxAttempts: 1, followOnFail: "STOP" });
+    for (const mid of ["A", "B"]) {
+      await age(id);
+      await tap(mid, tapPayload("RECHECK", id));
+    }
+    assert.equal((await run("C1")).state, "ABANDONED");
+    take();
+    await age(id);
+    await tap("C", tapPayload("RECHECK", id));
+    assert.deepEqual(take(), []);
+    follows = true;
+    await age(id);
+    await tap("D", tapPayload("RECHECK", id));
+    assert.equal((await run("C1")).state, "DELIVERED");
+  });
+
+  test("a comment dropped by a pause doesn't block the person after resuming", async () => {
+    await makeAutomation();
+    await comment("C1", "link");
+    await db.automation.update({ where: { id: automationId }, data: { active: false } });
+    await drain();
+    await db.automation.update({ where: { id: automationId }, data: { active: true } });
+    await comment("C2", "link");
+    await drain();
+    assert.equal((await run("C2")).state, "PRIVATE_REPLIED");
+  });
+
+  test("a paused automation ignores taps, and the same button works after resuming", async () => {
+    const id = await start();
+    await db.automation.update({ where: { id: automationId }, data: { active: false } });
+    await tap("M1", tapPayload("GATE", id));
+    assert.deepEqual(take(), []);
+    await db.automation.update({ where: { id: automationId }, data: { active: true } });
+    await tap("M2", tapPayload("GATE", id));
+    assert.equal((await run("C1")).state, "DELIVERED");
   });
 });

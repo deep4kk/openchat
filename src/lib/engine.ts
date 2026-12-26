@@ -23,7 +23,7 @@ import { limits } from "./env";
 import { allowedClaimsInclude, isAllowedAccount } from "./allowlist";
 import { clickUrl, tapPayload, validRunSig } from "./links";
 import { parseAutomation, type ParsedAutomation } from "./automation-schema";
-import { payload, pickRandom, selectAutomation } from "./matching";
+import { labelKey, payload, pickRandom, selectAutomation } from "./matching";
 import {
   GraphError,
   getFollowStatus,
@@ -145,8 +145,13 @@ function replyDelayMs(automation: { replyDelaySeconds: number }) {
   return Math.min(total, Math.max(base, 250_000));
 }
 
-/** States that don't count as "this person already went through the automation". */
-const RETRYABLE_STATES = ["FAILED", "EXPIRED"];
+/**
+ * Runs that count as "this person already went through the automation". Failed and expired ones
+ * don't, nor do those dropped before their DM was sent because the automation was paused.
+ */
+const wentThrough = {
+  OR: [{ state: { notIn: ["FAILED", "EXPIRED", "ABANDONED"] } }, { state: "ABANDONED", privateRepliedAt: { not: null } }],
+} satisfies Prisma.RunWhereInput;
 
 type NewRun = { commentId: string; text: string; mediaId: string; igsid: string; username?: string };
 
@@ -166,13 +171,20 @@ function queuedRun(accountId: string, automationId: string, c: NewRun, delayMs: 
   };
 }
 
+/** Compared by username too: Instagram can report the account under another ID than the one webhooks are addressed to. */
+const isOwnComment = (account: Account, from?: { id?: string; username?: string }) =>
+  (from?.id !== undefined && [account.igUserId, account.igScopedId].includes(from.id)) ||
+  from?.username?.toLowerCase() === account.username.toLowerCase();
+
 /** Returns true if a new run was queued. */
 async function queueComment(account: Account, value: CommentValue): Promise<boolean> {
   const igsid = value?.from?.id;
   const mediaId = value?.media?.id;
   const text = value?.text ?? "";
   // Ignore our own comments/replies (including the public replies we post).
-  if (!value?.id || !igsid || !mediaId || igsid === account.igUserId) return false;
+  if (!value?.id || !igsid || !mediaId || isOwnComment(account, value.from)) return false;
+  // Replies inside a comment thread are people talking to each other (or answering our public reply).
+  if (value.parent_id && value.parent_id !== mediaId) return false;
 
   const rows = (await db.automation.findMany({ where: { accountId: account.id, active: true } })).map(parseAutomation);
   const automation = selectAutomation(rows, mediaId, text);
@@ -180,7 +192,7 @@ async function queueComment(account: Account, value: CommentValue): Promise<bool
 
   if (automation.oncePerUser) {
     const previous = await db.run.findFirst({
-      where: { automationId: automation.id, igsid, state: { notIn: RETRYABLE_STATES } },
+      where: { automationId: automation.id, igsid, ...wentThrough },
       select: { id: true },
     });
     if (previous) return false;
@@ -235,7 +247,7 @@ export async function queueExistingComments(account: Account, automationId: stri
       const eligible: { run: NewRun; commentedAt: Date }[] = [];
       for (const c of res.data) {
         result.found++;
-        if (c.from?.id === account.igUserId || (c.username ?? c.from?.username)?.toLowerCase() === account.username.toLowerCase()) {
+        if (isOwnComment(account, { id: c.from?.id, username: c.username ?? c.from?.username })) {
           result.own++;
           continue;
         }
@@ -264,7 +276,7 @@ export async function queueExistingComments(account: Account, automationId: stri
           db.run.findMany({ where: { commentId: { in: eligible.map((e) => e.run.commentId) } }, select: { commentId: true } }),
           automation.oncePerUser
             ? db.run.findMany({
-                where: { automationId, igsid: { in: eligible.map((e) => e.run.igsid) }, state: { notIn: RETRYABLE_STATES } },
+                where: { automationId, igsid: { in: eligible.map((e) => e.run.igsid) }, ...wentThrough },
                 select: { igsid: true },
               })
             : [],
@@ -349,10 +361,28 @@ export async function processQueue() {
   }
 }
 
-async function requeue(runId: string, delayMs: number, data: Prisma.RunUpdateInput = {}) {
-  await db.run.update({
-    where: { id: runId },
-    data: { ...data, state: "QUEUED", nextAttemptAt: new Date(Date.now() + delayMs) },
+/** Ends a send attempt. Does nothing if the person's tap has moved the run on in the meantime (see continueRun). */
+async function finishSending(runId: string, data: Prisma.RunUpdateManyMutationInput) {
+  await db.run.updateMany({ where: { id: runId, state: "SENDING" }, data });
+}
+
+async function requeue(runId: string, delayMs: number, data: Prisma.RunUpdateManyMutationInput = {}) {
+  await finishSending(runId, { ...data, state: "QUEUED", nextAttemptAt: new Date(Date.now() + delayMs) });
+}
+
+/**
+ * "Once per person" is checked when a comment is queued, but two comments arriving together can
+ * both pass. By sending time both rows exist: the earlier one wins, unless the later was already sent.
+ */
+async function isDuplicate(run: Run) {
+  const others = await db.run.findMany({
+    where: { automationId: run.automationId, igsid: run.igsid, id: { not: run.id }, ...wentThrough },
+    select: { id: true, state: true, createdAt: true },
+  });
+  return others.some((o) => {
+    if (!["QUEUED", "SENDING"].includes(o.state)) return true;
+    const diff = o.createdAt.getTime() - run.createdAt.getTime();
+    return diff < 0 || (diff === 0 && o.id < run.id);
   });
 }
 
@@ -369,8 +399,12 @@ async function sendQueuedRun(run: Run & { account: Account; automation: Automati
   const automation = parseAutomation(run.automation);
 
   if (!automation.active) {
-    await db.run.update({ where: { id: run.id }, data: { state: "ABANDONED", error: "Automation was paused before sending" } });
+    await finishSending(run.id, { state: "ABANDONED", error: "Automation was paused before sending" });
     return;
+  }
+  if (automation.oncePerUser && (await isDuplicate(run))) {
+    await db.run.deleteMany({ where: { id: run.id, state: "SENDING" } });
+    return trace("queued comment dropped: this person already has a run (once per person)");
   }
   if (account.status !== "ACTIVE") {
     await requeue(run.id, 10 * MINUTE, { error: "Instagram account needs to be reconnected" });
@@ -407,10 +441,7 @@ async function sendQueuedRun(run: Run & { account: Account; automation: Automati
     }
 
     const dmUserId = await sendOpener(token, run, automation);
-    await db.run.update({
-      where: { id: run.id },
-      data: { state: "PRIVATE_REPLIED", privateRepliedAt: new Date(), error: null, ...(dmUserId ? { dmUserId } : {}) },
-    });
+    await finishSending(run.id, { state: "PRIVATE_REPLIED", privateRepliedAt: new Date(), error: null, ...(dmUserId ? { dmUserId } : {}) });
   } catch (err) {
     const attempts = run.sendAttempts + 1;
     if (err instanceof GraphError && err.isAuth) {
@@ -421,7 +452,7 @@ async function sendQueuedRun(run: Run & { account: Account; automation: Automati
     } else if ((!(err instanceof GraphError) || err.isTransient) && attempts < MAX_TRANSIENT_RETRIES) {
       await requeue(run.id, 2 ** attempts * MINUTE, { sendAttempts: attempts, error: errorText(err) });
     } else {
-      await db.run.update({ where: { id: run.id }, data: { state: "FAILED", sendAttempts: attempts, error: errorText(err) } });
+      await finishSending(run.id, { state: "FAILED", sendAttempts: attempts, error: errorText(err) });
     }
   }
 }
@@ -439,7 +470,7 @@ export function retryAttachedButton() {
  * The one allowed private reply (a refused attempt doesn't use it up). Tried in order:
  *  1. the message with the button attached under it, which stays in the chat;
  *  2. the message with a quick-reply chip, which sits above the keyboard and vanishes once used;
- *  3. plain text asking for a reply (any reply continues the flow, see handleMessaging).
+ *  3. plain text asking them to type the button's label (see typedButtonLabel).
  * Returns the recipient's ID in DMs as Instagram reports it (see continueRun).
  */
 async function sendOpener(token: string, run: Run, automation: ParsedAutomation): Promise<string | undefined> {
@@ -504,24 +535,49 @@ async function handleMessaging(account: Account, event: MessagingEvent) {
   const raw = event.message?.quick_reply?.payload ?? event.postback?.payload;
   const tapped = payload.parse(raw);
   trace(`${kind} received: ${tapped ? `button ${tapped.kind}` : raw ? "button with an unknown payload" : "no button payload"}`);
-  await withLock(`${account.id}:${igsid}`, () => continueRun(account, igsid, tapped?.runId, tapped?.sig));
+  await withLock(`${account.id}:${igsid}`, () => continueRun(account, igsid, tapped, event.message?.text));
 }
+
+/**
+ * Runs whose opening DM was sent, so its button may be used. Includes the ones that ran out of
+ * follow attempts: once the person does follow, tapping again gets them the link.
+ */
+const hasOpener = (run: Run) =>
+  ["PRIVATE_REPLIED", "AWAITING_FOLLOW", "DELIVERED"].includes(run.state) || (run.state === "ABANDONED" && run.privateRepliedAt !== null);
 
 /** The run a message belongs to: the newest one where this person still has a step to take. */
 const waitingRunOf = (accountId: string, igsid: string) =>
   db.run.findFirst({
-    where: { accountId, OR: [{ igsid }, { dmUserId: igsid }], state: { in: ["PRIVATE_REPLIED", "AWAITING_FOLLOW"] } },
+    where: {
+      accountId,
+      AND: [
+        { OR: [{ igsid }, { dmUserId: igsid }] },
+        { OR: [{ state: { in: ["PRIVATE_REPLIED", "AWAITING_FOLLOW"] } }, { state: "ABANDONED", privateRepliedAt: { not: null } }] },
+      ],
+    },
     orderBy: { createdAt: "desc" },
   });
 
-async function continueRun(account: Account, igsid: string, runId?: string, sig?: string) {
+/**
+ * True if the message is just the label of one of the flow's buttons ("Send me the link").
+ * Case, punctuation and emoji don't matter, but any other words make it an ordinary message.
+ */
+function typedButtonLabel(automation: Automation, text: string) {
+  const typed = labelKey(text);
+  return typed !== "" && [automation.openingButton, automation.followConfirmLabel].some((label) => labelKey(label) === typed);
+}
+
+async function continueRun(account: Account, igsid: string, tapped: ReturnType<typeof payload.parse>, text = "") {
+  const { runId, sig } = tapped ?? {};
   // A signed tap identifies its run on its own: only we can sign a run ID, and the button only
   // ever exists in the private DM to that commenter. The sender's ID is not compared, because
   // Instagram can report a different ID for the same person in DMs than it did on their comment;
   // requiring them to match would silently drop every tap.
   // Buttons sent before taps were signed carry a bare run ID; that is only trusted from the
-  // run's own commenter. Any other message from someone mid-flow counts as a tap too, so the
-  // flow still works if their client didn't show the button.
+  // run's own commenter.
+  // Ordinary messages never continue the flow: someone who didn't tap may simply be chatting with
+  // the account owner. The one exception is typing a button's label, which the plain-text opener
+  // asks for and which covers clients that don't show the button.
   const signed = Boolean(runId && validRunSig(runId, sig));
   let run: Run | null;
   if (signed) run = await db.run.findFirst({ where: { id: runId, accountId: account.id } });
@@ -532,7 +588,14 @@ async function continueRun(account: Account, igsid: string, runId?: string, sig?
       (await waitingRunOf(account.id, igsid));
   }
   if (!run) return trace(signed ? "tap ignored: its run no longer exists" : "message ignored: this person has no run waiting for a tap");
-  if (!["PRIVATE_REPLIED", "AWAITING_FOLLOW", "DELIVERED"].includes(run.state)) return trace(`tap ignored: run is ${run.state}`);
+  const row = await db.automation.findUnique({ where: { id: run.automationId } });
+  if (!row) return trace("tap ignored: its automation was deleted");
+  if (!tapped && !typedButtonLabel(row, text)) return trace("message ignored: not a button tap");
+  if (!row.active) return trace("tap ignored: its automation is paused");
+  // A signed tap proves the opening DM arrived, even if Instagram's confirmation of it got lost
+  // and the run is recorded as failed or waiting to be sent again.
+  const openerUnrecorded = !hasOpener(run);
+  if (openerUnrecorded && !signed) return trace(`tap ignored: run is ${run.state}`);
   if (run.lastUserMessageAt && Date.now() - run.lastUserMessageAt.getTime() < DEBOUNCE_MS) return trace("tap ignored: double tap");
   if (run.igsid !== igsid && run.dmUserId !== igsid) trace("tap matched by run ID; the sender's DM ID differs from the comment's");
 
@@ -540,13 +603,16 @@ async function continueRun(account: Account, igsid: string, runId?: string, sig?
   // instances, where the in-process lock doesn't reach. Only one claim wins.
   const claimed = await db.run.updateMany({
     where: { id: run.id, lastUserMessageAt: run.lastUserMessageAt },
-    // The sender's ID is kept so a typed reply (no button, no run ID) finds this run too.
-    data: { lastUserMessageAt: new Date(), ...(run.igsid !== igsid ? { dmUserId: igsid } : {}) },
+    // The sender's ID is kept so a typed button label (no run ID) finds this run too.
+    data: {
+      lastUserMessageAt: new Date(),
+      ...(run.igsid !== igsid ? { dmUserId: igsid } : {}),
+      // Also takes the run out of the send queue.
+      ...(openerUnrecorded ? { state: "PRIVATE_REPLIED", privateRepliedAt: new Date(), error: null } : {}),
+    },
   });
   if (claimed.count === 0) return trace("tap ignored: another request is already handling it");
 
-  const row = await db.automation.findUnique({ where: { id: run.automationId } });
-  if (!row) return trace("tap ignored: its automation was deleted");
   trace(`tap accepted: run is ${run.state}, follow gate ${row.askToFollow ? "on" : "off"}`);
   const automation = parseAutomation(row);
   const to: Recipient = { id: igsid };
@@ -562,7 +628,7 @@ async function continueRun(account: Account, igsid: string, runId?: string, sig?
     let follows = false;
     let checkError: string | null = null;
     try {
-      follows = (await getFollowStatus(token, igsid)).is_user_follow_business === true;
+      follows = (await retrying(() => getFollowStatus(token, igsid))).is_user_follow_business === true;
     } catch (err) {
       if (err instanceof GraphError && (err.isAuth || err.isRateLimit)) throw err;
       checkError = `Follow check failed: ${errorText(err)}`;
@@ -600,6 +666,19 @@ async function continueRun(account: Account, igsid: string, runId?: string, sig?
   }
 }
 
+/** Answers to a tap aren't queued, so a brief Instagram hiccup is retried on the spot. */
+async function retrying<T>(fn: () => Promise<T>): Promise<T> {
+  for (const delay of [1000, 3000]) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!(err instanceof GraphError && err.isTransient) || err.isAuth || err.isRateLimit) throw err;
+      await sleep(delay);
+    }
+  }
+  return fn();
+}
+
 async function deliverLink(token: string, to: Recipient, run: Run, automation: ParsedAutomation) {
   if (automation.linkUrl) {
     await sendCard(token, to, automation.linkMessage, "👇 Tap below", [
@@ -608,7 +687,7 @@ async function deliverLink(token: string, to: Recipient, run: Run, automation: P
     ]);
   } else {
     // No link: the final DM is just the message.
-    await sendMessage(token, to, { text: automation.linkMessage });
+    await retrying(() => sendMessage(token, to, { text: automation.linkMessage }));
   }
   await db.run.update({ where: { id: run.id }, data: { state: "DELIVERED", error: null } });
   trace("final DM sent");
@@ -621,12 +700,14 @@ async function deliverLink(token: string, to: Recipient, run: Run, automation: P
 async function sendCard(token: string, to: Recipient, text: string, fallbackTitle: string, buttons: Button[]) {
   let title = text;
   if (text.length > CARD_TITLE_MAX) {
-    await sendMessage(token, to, { text });
+    await retrying(() => sendMessage(token, to, { text }));
     title = fallbackTitle.slice(0, CARD_TITLE_MAX);
   }
-  await sendMessage(token, to, {
-    attachment: { type: "template", payload: { template_type: "generic", elements: [{ title, buttons }] } },
-  });
+  await retrying(() =>
+    sendMessage(token, to, {
+      attachment: { type: "template", payload: { template_type: "generic", elements: [{ title, buttons }] } },
+    }),
+  );
 }
 
 /** Returns false if this webhook event was already handled. */

@@ -50,6 +50,13 @@ export function selectAutomation<T extends MatchableAutomation>(
   return candidates[0] ?? null;
 }
 
+/** A button label or message reduced to its words, for comparing the two. Labels without any words are kept as they are. */
+export function labelKey(text: string): string {
+  const clean = text.normalize("NFKC").toLowerCase().trim();
+  // Apostrophes are dropped rather than split on, so "I'm", "I’m" and "Im" are the same.
+  return clean.replace(/['’]/g, "").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim() || clean;
+}
+
 export function pickRandom<T>(items: T[]): T | undefined {
   return items.length ? items[Math.floor(Math.random() * items.length)] : undefined;
 }
