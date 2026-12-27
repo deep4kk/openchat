@@ -43,21 +43,76 @@ export async function shouldDrainHere() {
 }
 
 /**
+ * How long after a request started its function may keep starting sends. The rest of Vercel's 300 s
+ * (maxDuration) is for finishing the last one, so it isn't cut off halfway.
+ */
+export const DRAIN_MS = 260_000;
+
+type Drain = { end: number; again: boolean; done: Promise<void> };
+/** The loop sending from this process, and the one call waiting to take over when it ends. */
+let current: Drain | null = null;
+let successor: { end: number; replace: () => void } | null = null;
+/** A loop still registered this long after its end is stuck; don't wait for it. */
+const STUCK_MS = 30_000;
+
+/**
  * For serverless hosts (Vercel) with no always-on worker: keep sending for up to `ms`
  * after a webhook, so a fresh comment gets its reply once its short human-like delay is over.
  * Anything due later (rate-limit backoff, retries) is picked up by the next webhook or the daily cron.
+ *
+ * One Vercel server handles many webhooks at once, and they share a handful of database connections.
+ * So only one loop runs per server: a call that would outlast it waits, without touching the database,
+ * and takes over when it ends. Any other call leaves the work to the loop that is already running.
  */
 export async function drainQueueFor(ms: number) {
   const end = Date.now() + ms;
+  while (current && Date.now() < current.end + STUCK_MS) {
+    current.again = true; // it may be about to stop, having looked before our comment was queued
+    if (end <= Math.max(current.end, successor?.end ?? 0)) return;
+    successor?.replace();
+    if (!(await waitForTurn(current, end))) return;
+  }
+  if (Date.now() >= end) return;
+
+  const drain: Drain = { end, again: false, done: Promise.resolve() };
+  current = drain;
+  drain.done = drainLoop(drain).finally(() => {
+    if (current === drain) current = null;
+  });
+  await drain.done;
+}
+
+/** True once `running` has ended; false if a longer-lasting call replaced this one or its own time ran out. */
+async function waitForTurn(running: Drain, end: number) {
+  let timer: NodeJS.Timeout | undefined;
+  let me: typeof successor = null;
+  const giveUp = new Promise<false>((resolve) => {
+    me = successor = { end, replace: () => resolve(false) };
+    timer = setTimeout(() => resolve(false), Math.max(0, end - Date.now()));
+  });
+  try {
+    return await Promise.race([running.done.then(() => true), giveUp]);
+  } finally {
+    clearTimeout(timer);
+    if (successor === me) successor = null;
+  }
+}
+
+async function drainLoop(drain: Drain) {
+  const { end } = drain;
   while (Date.now() < end) {
     let wait = 5000;
+    drain.again = false;
     try {
       await processQueue(end);
       const first = { where: { state: "QUEUED" }, orderBy: { nextAttemptAt: "asc" }, select: { nextAttemptAt: true } } as const;
       const [next] = [await db.run.findFirst(first), await db.directSend.findFirst(first)]
         .filter((r) => r !== null)
         .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime());
-      if (!next || next.nextAttemptAt.getTime() > end) return;
+      if (!next || next.nextAttemptAt.getTime() > end) {
+        if (drain.again) continue;
+        return;
+      }
       // Already due means another server is sending it: look in now and then in case that one stops.
       const dueIn = next.nextAttemptAt.getTime() - Date.now();
       if (dueIn > 0) wait = Math.min(5000, dueIn + 100);
@@ -65,6 +120,6 @@ export async function drainQueueFor(ms: number) {
       // A busy database must not end the only thing that is sending.
       console.error("[autodm] queue error", err);
     }
-    await new Promise((r) => setTimeout(r, wait));
+    await new Promise((r) => setTimeout(r, Math.max(0, Math.min(wait, end - Date.now()))));
   }
 }

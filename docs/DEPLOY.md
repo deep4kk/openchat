@@ -79,6 +79,27 @@ Current prices: https://vercel.com/pricing and https://render.com/pricing.
 | `SOURCE_CODE_URL` | optional, footer link | |
 | `MAX_DMS_PER_HOUR`, `MAX_PUBLIC_REPLIES_PER_HOUR`, `MIN_SEND_GAP_MS` | | optional |
 
+## No Render worker? Wake the queue every minute
+
+Without the worker, Vercel sends the queue whenever Instagram calls the webhook, plus once a day. In quiet periods, or after
+a pause for a rate limit or hourly cap, queued DMs would wait. With a Supabase database, its scheduler can fill the gap:
+
+1. Set `CRON_SECRET` on Vercel (`openssl rand -hex 32`) and redeploy.
+2. In Supabase, turn on the `pg_cron` and `pg_net` extensions (Database → Extensions).
+3. In the SQL editor, run this with your own address and secret:
+
+```sql
+select cron.schedule('autodm-queue', '* * * * *', $$
+  select net.http_get(
+    url := 'https://YOUR-PROJECT.vercel.app/api/cron/queue',
+    headers := jsonb_build_object('Authorization', 'Bearer YOUR_CRON_SECRET')
+  );
+$$);
+```
+
+`select status_code, created from net._http_response order by created desc limit 5;` should show `200`.
+To stop it: `select cron.unschedule('autodm-queue');`
+
 ## Database: SQLite locally, PostgreSQL when hosted
 
 `scripts/prisma.mjs` picks the schema from `DATABASE_URL`: `prisma/schema.prisma` (SQLite) for `file:` URLs, and

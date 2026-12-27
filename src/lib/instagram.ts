@@ -56,6 +56,19 @@ async function call<T>(url: string, init: RequestInit = {}): Promise<T> {
   return json as T;
 }
 
+/** For reads only: a brief network or Instagram problem is retried, since reading twice does no harm. */
+async function read<T>(url: string): Promise<T> {
+  for (const delay of [1000, 3000]) {
+    try {
+      return await call<T>(url);
+    } catch (err) {
+      if (!(err instanceof GraphError && err.isTransient) || err.isAuth || err.isRateLimit) throw err;
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+  return call<T>(url);
+}
+
 // ---------- OAuth ----------
 
 export function authorizeUrl(state: string): string {
@@ -166,7 +179,7 @@ export async function listMedia(token: string, after?: string, limit = 30) {
     access_token: token,
   });
   if (after) params.set("after", after);
-  return call<{ data: IgMedia[]; paging?: { cursors?: { after?: string }; next?: string } }>(
+  return read<{ data: IgMedia[]; paging?: { cursors?: { after?: string }; next?: string } }>(
     graph(`/me/media?${params}`),
   );
 }
@@ -186,7 +199,7 @@ export type IgComment = {
 export async function listComments(token: string, mediaId: string, after?: string) {
   const params = new URLSearchParams({ fields: "id,text,timestamp,username,from", limit: "50", access_token: token });
   if (after) params.set("after", after);
-  return call<{ data: IgComment[]; paging?: { cursors?: { after?: string }; next?: string } }>(
+  return read<{ data: IgComment[]; paging?: { cursors?: { after?: string }; next?: string } }>(
     graph(`/${mediaId}/comments?${params}`),
   );
 }

@@ -75,6 +75,10 @@ export default function HostingGuide() {
         which case the website sends the queue itself and no worker is needed. A free Render web service sleeps after 15
         minutes without visits, so use a paid one.
       </p>
+      <p>
+        Running without the worker? Vercel then sends whenever Instagram calls the webhook. To keep the queue moving in quiet
+        periods too, have a scheduler call <code>/api/cron/queue</code> every minute: see <code>docs/DEPLOY.md</code>.
+      </p>
 
       <h2 id="cost">What it costs</h2>
       <div className="table-wrap">

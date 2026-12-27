@@ -8,6 +8,7 @@ import { execSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Prisma } from "@prisma/client";
 
 const dir = mkdtempSync(join(tmpdir(), "autodm-test-"));
 process.env.DATABASE_URL = `file:${join(dir, "test.db")}`;
@@ -66,11 +67,11 @@ globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
   return new Response(JSON.stringify({ id: "ok", message_id: "mid" }));
 }) as typeof fetch;
 
-const { db } = await import("../src/lib/db.ts");
+const { db, withDbRetry } = await import("../src/lib/db.ts");
 const { encrypt } = await import("../src/lib/crypto.ts");
-const { handleWebhook, processQueue, queueExistingComments, retryAttachedButton } = await import("../src/lib/engine.ts");
+const { handleWebhook, receiveWebhook, processQueue, queueExistingComments, retryAttachedButton } = await import("../src/lib/engine.ts");
 const { previewDirectSend, startDirectSend, directSendStatus } = await import("../src/lib/direct-send.ts");
-const { shouldDrainHere } = await import("../src/lib/worker.ts");
+const { drainQueueFor, shouldDrainHere } = await import("../src/lib/worker.ts");
 const { toRow, defaults } = await import("../src/lib/automation-schema.ts");
 const { clickUrl, tapPayload } = await import("../src/lib/links.ts");
 const { mayLogIn } = await import("../src/lib/allowlist.ts");
@@ -667,6 +668,102 @@ describe("busy queue", () => {
       delete process.env.VERCEL;
       delete process.env.DISABLE_VERCEL_DRAIN;
     }
+  });
+});
+
+describe("sending loops on one server", () => {
+  const queueDueIn = async (id: string, ms: number) => {
+    await comment(id, "link", { from: `FAN_${id}` });
+    await db.run.update({ where: { commentId: id }, data: { nextAttemptAt: new Date(Date.now() + ms) } });
+  };
+
+  /** Prisma's models are proxies that t.mock can't patch, so replace the method by hand. */
+  const patch = (t: { after: (fn: () => void) => void }, method: "groupBy" | "findFirst", around: () => Promise<void>) => {
+    const model = db.directSend as unknown as Record<string, (args: unknown) => Promise<unknown>>;
+    const original = model[method];
+    model[method] = async (args) => {
+      await around();
+      return original(args);
+    };
+    t.after(() => void (model[method] = original));
+  };
+
+  test("many webhooks at once share one loop", async (t) => {
+    await makeAutomation({ publicReplyEnabled: false });
+    await queueDueIn("L1", 600);
+    let looks = 0;
+    patch(t, "groupBy", async () => void looks++);
+    await Promise.all(Array.from({ length: 30 }, () => drainQueueFor(3000)));
+    assert.equal(take().length, 1);
+    assert.ok(looks > 0 && looks <= 8, `looked at the queue ${looks} times`);
+  });
+
+  test("a later call takes over what is due after the first loop's time", async () => {
+    await makeAutomation({ publicReplyEnabled: false });
+    await queueDueIn("L1", 200);
+    await queueDueIn("L2", 1200);
+    const first = drainQueueFor(700);
+    const second = drainQueueFor(4000);
+    await first;
+    assert.equal(take().length, 1);
+    await second;
+    assert.equal(take().length, 1);
+  });
+
+  test("a comment queued while the loop is stopping is still sent", async (t) => {
+    await makeAutomation({ publicReplyEnabled: false });
+    let short: Promise<void> | undefined;
+    // The loop's last look: it has already seen an empty queue of comments when this one arrives.
+    patch(t, "findFirst", async () => {
+      if (short) return;
+      await queueDueIn("L1", 0);
+      short = drainQueueFor(500);
+    });
+    await drainQueueFor(3000);
+    await short;
+    assert.equal(take().length, 1);
+  });
+});
+
+describe("database trouble", () => {
+  const busy = () => new Prisma.PrismaClientKnownRequestError("no free connection", { code: "P2024", clientVersion: "test" });
+
+  test("a query that got no connection is repeated; other errors are not", async () => {
+    let tries = 0;
+    assert.equal(await withDbRetry(async () => { if (++tries < 3) throw busy(); return "ok"; }, [1, 1]), "ok");
+    tries = 0;
+    await assert.rejects(withDbRetry(async () => { tries++; throw busy(); }, [1, 1]));
+    assert.equal(tries, 3);
+    tries = 0;
+    await assert.rejects(withDbRetry(async () => { tries++; throw new Error("other"); }, [1, 1]));
+    assert.equal(tries, 1);
+  });
+
+  test("a comment that can't be saved is reported to Meta, and its next delivery is queued once", async () => {
+    await makeAutomation();
+    const model = db.automation as unknown as Record<string, unknown>;
+    const original = model.findMany;
+    const body = {
+      object: "instagram",
+      entry: [{ id: "BIZ", time: 0, changes: [{ field: "comments", value: { id: "D1", text: "link", from: { id: "FAN" }, media: { id: "REEL1" } } }] }],
+    };
+    model.findMany = async () => { throw busy(); };
+    try {
+      await assert.rejects(receiveWebhook(body));
+    } finally {
+      model.findMany = original;
+    }
+    await receiveWebhook(body);
+    await receiveWebhook(body);
+    assert.equal(await db.run.count(), 1);
+  });
+
+  test("a brief Instagram error while reading existing comments is retried", async () => {
+    await makeAutomation();
+    existing = [{ id: "D2", text: "link", timestamp: new Date().toISOString(), from: { id: "FAN2" } }];
+    failures = [{ match: "/comments?", times: 1, status: 500, code: 2 }];
+    const account = await db.account.findUniqueOrThrow({ where: { id: accountId } });
+    assert.equal((await queueExistingComments(account, automationId)).queued, 1);
   });
 });
 

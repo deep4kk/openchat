@@ -19,7 +19,7 @@
 import { randomUUID } from "node:crypto";
 import type { Account, Automation, DirectSend, Run } from "@prisma/client";
 import { Prisma } from "@prisma/client";
-import { db } from "./db";
+import { db, isDbUnavailable } from "./db";
 import { limits } from "./env";
 import { allowedClaimsInclude, isAllowedAccount } from "./allowlist";
 import { clickUrl, tapPayload, validRunSig } from "./links";
@@ -77,8 +77,20 @@ const trace = (message: string) => console.log(`[autodm] ${message}`);
 const isMessagingEvent = (v: unknown): v is MessagingEvent =>
   typeof v === "object" && v !== null && "sender" in v && ("message" in v || "postback" in v);
 
-export async function handleWebhook(body: WebhookBody) {
-  if (body.object !== "instagram") return trace(`webhook ignored: object is ${String(body.object)}`);
+/**
+ * Saves what must not be lost (new comments) and returns the slower rest (answering taps) to run
+ * after Meta has its answer. Throws if the database is unavailable: the webhook then reports an
+ * error and Meta delivers the event again, which is safe because each comment is queued only once.
+ */
+export async function receiveWebhook(body: WebhookBody): Promise<() => Promise<void>> {
+  const taps: (() => Promise<void>)[] = [];
+  const answerTaps = async () => {
+    for (const tap of taps) await safely(tap, "messaging");
+  };
+  if (body.object !== "instagram") {
+    trace(`webhook ignored: object is ${String(body.object)}`);
+    return answerTaps;
+  }
   for (const entry of body.entry ?? []) {
     const shape = Object.keys(entry)
       .filter((k) => k !== "id" && k !== "time")
@@ -97,7 +109,7 @@ export async function handleWebhook(body: WebhookBody) {
     // Messages normally arrive under "messaging"; some app setups deliver them as a change instead.
     const events = [...(entry.messaging ?? [])];
     for (const change of entry.changes ?? []) {
-      if (change.field === "comments") await safely(() => handleComment(account, change.value as CommentValue), "comment");
+      if (change.field === "comments") await saveComment(account, change.value as CommentValue);
       else if (isMessagingEvent(change.value)) events.push(change.value);
       else trace(`webhook change "${change.field}" ignored`);
     }
@@ -105,10 +117,14 @@ export async function handleWebhook(body: WebhookBody) {
       trace(`${events.length} message event(s) ignored: account status is ${account.status}`);
       continue;
     }
-    for (const event of events) {
-      await safely(() => handleMessaging(account, event), "messaging");
-    }
+    for (const event of events) taps.push(() => handleMessaging(account, event));
   }
+  return answerTaps;
+}
+
+/** Both steps in one go. */
+export async function handleWebhook(body: WebhookBody) {
+  await (await receiveWebhook(body))();
 }
 
 async function safely(fn: () => Promise<void>, label: string) {
@@ -133,16 +149,22 @@ async function markReconnect(accountId: string) {
 // ---------------------------------------------------------------- comments
 
 /** Matches the comment to an automation and queues it. Sending happens in processQueue. */
-async function handleComment(account: Account, value: CommentValue) {
-  await queueComment(account, value);
+async function saveComment(account: Account, value: CommentValue) {
+  try {
+    await queueComment(account, value);
+  } catch (err) {
+    // Worth another delivery by Meta; anything else would fail the same way every time.
+    if (isDbUnavailable(err)) throw err;
+    console.error("[autodm] comment handler failed", err);
+  }
 }
 
 /** The automation's chosen delay plus a little randomness, so replies don't land on the exact same second. */
 function replyDelayMs(automation: { replyDelaySeconds: number }) {
   const base = Math.max(0, automation.replyDelaySeconds) * 1000;
   const total = base + jitter(1000, 1000 + Math.max(2000, base * 0.2));
-  // Stay inside the 280 s the Vercel webhook keeps sending for (see drainQueueFor).
-  return Math.min(total, Math.max(base, 250_000));
+  // Stay inside the time the Vercel webhook keeps sending for (see DRAIN_MS).
+  return Math.min(total, Math.max(base, 245_000));
 }
 
 /**
