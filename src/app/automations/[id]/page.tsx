@@ -4,6 +4,7 @@ import { requireAccount } from "@/lib/session";
 import { parseAutomation } from "@/lib/automation-schema";
 import { Topbar } from "@/components/Topbar";
 import { AutomationForm } from "@/components/AutomationForm";
+import { SendLinkPanel } from "@/components/SendLinkPanel";
 import { RunsTable } from "@/components/RunsTable";
 
 export const dynamic = "force-dynamic";
@@ -51,6 +52,9 @@ export default async function EditAutomation({ params }: { params: Promise<{ id:
           replyDelaySeconds: a.replyDelaySeconds,
         }}
       />
+      {a.mediaScope === "SPECIFIC_MEDIA" && (
+        <SendLinkPanel id={a.id} linkUrl={a.linkUrl} askToFollow={a.askToFollow} oncePerUser={a.oncePerUser} />
+      )}
       <section className="card stack" style={{ marginTop: 20 }}>
         <h2>Activity</h2>
         <RunsTable runs={runs} />

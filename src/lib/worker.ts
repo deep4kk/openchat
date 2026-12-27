@@ -35,10 +35,9 @@ const WORKER_STALLED_MS = 2 * 60_000;
 export async function shouldDrainHere() {
   if (!process.env.VERCEL) return false;
   if (process.env.DISABLE_VERCEL_DRAIN !== "1") return true;
-  const overdue = await db.run.findFirst({
-    where: { state: "QUEUED", nextAttemptAt: { lt: new Date(Date.now() - WORKER_STALLED_MS) } },
-    select: { id: true },
-  });
+  const where = { state: "QUEUED", nextAttemptAt: { lt: new Date(Date.now() - WORKER_STALLED_MS) } };
+  const overdue =
+    (await db.run.findFirst({ where, select: { id: true } })) ?? (await db.directSend.findFirst({ where, select: { id: true } }));
   if (overdue) console.warn("[autodm] The separate worker isn't sending; sending from Vercel instead");
   return overdue !== null;
 }
@@ -54,11 +53,10 @@ export async function drainQueueFor(ms: number) {
     let wait = 5000;
     try {
       await processQueue(end);
-      const next = await db.run.findFirst({
-        where: { state: "QUEUED" },
-        orderBy: { nextAttemptAt: "asc" },
-        select: { nextAttemptAt: true },
-      });
+      const first = { where: { state: "QUEUED" }, orderBy: { nextAttemptAt: "asc" }, select: { nextAttemptAt: true } } as const;
+      const [next] = [await db.run.findFirst(first), await db.directSend.findFirst(first)]
+        .filter((r) => r !== null)
+        .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime());
       if (!next || next.nextAttemptAt.getTime() > end) return;
       // Already due means another server is sending it: look in now and then in case that one stops.
       const dueIn = next.nextAttemptAt.getTime() - Date.now();

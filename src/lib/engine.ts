@@ -17,12 +17,13 @@
  *  - Everything after the opener is a direct answer to the user's own tap.
  */
 import { randomUUID } from "node:crypto";
-import type { Account, Automation, Run } from "@prisma/client";
+import type { Account, Automation, DirectSend, Run } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import { db } from "./db";
 import { limits } from "./env";
 import { allowedClaimsInclude, isAllowedAccount } from "./allowlist";
 import { clickUrl, tapPayload, validRunSig } from "./links";
+import { PRIVATE_REPLY_WINDOW, isOwnComment } from "./direct-send";
 import { parseAutomation, type ParsedAutomation } from "./automation-schema";
 import { labelKey, payload, pickRandom, selectAutomation } from "./matching";
 import {
@@ -42,8 +43,6 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const CARD_TITLE_MAX = 80;
-/** Private replies must go out within 7 days of the comment; stop a little earlier. */
-const PRIVATE_REPLY_WINDOW = 7 * DAY - 6 * HOUR;
 /** Taps arriving this soon after the previous step are treated as double taps. */
 const DEBOUNCE_MS = 4000;
 const MAX_TRANSIENT_RETRIES = 5;
@@ -171,11 +170,6 @@ function queuedRun(accountId: string, automationId: string, c: NewRun, delayMs: 
     ...(commentedAt ? { createdAt: commentedAt } : {}),
   };
 }
-
-/** Compared by username too: Instagram can report the account under another ID than the one webhooks are addressed to. */
-const isOwnComment = (account: Account, from?: { id?: string; username?: string }) =>
-  (from?.id !== undefined && [account.igUserId, account.igScopedId].includes(from.id)) ||
-  from?.username?.toLowerCase() === account.username.toLowerCase();
 
 /** Returns true if a new run was queued. */
 async function queueComment(account: Account, value: CommentValue): Promise<boolean> {
@@ -347,14 +341,23 @@ export async function processQueue(deadline = Infinity) {
     where: { state: "SENDING", updatedAt: { lt: new Date(now - 5 * MINUTE) } },
     data: { state: "QUEUED" },
   });
+  await db.directSend.updateMany({
+    where: { state: "SENDING", updatedAt: { lt: new Date(now - 5 * MINUTE) } },
+    data: { state: "QUEUED" },
+  });
   if (now - lastCleanup > HOUR) {
     lastCleanup = now;
     await db.processedEvent.deleteMany({ where: { createdAt: { lt: new Date(now - 7 * DAY) } } });
   }
 
   // Each account has its own queue, so a backlog on one never holds up another.
-  const accounts = await db.run.groupBy({ by: ["accountId"], where: { state: "QUEUED", nextAttemptAt: { lte: new Date() } } });
-  await Promise.all(accounts.map(({ accountId }) => safely(() => sendForAccount(accountId, deadline), "queue")));
+  const due = { state: "QUEUED", nextAttemptAt: { lte: new Date() } };
+  const [runs, directSends] = await Promise.all([
+    db.run.groupBy({ by: ["accountId"], where: due }),
+    db.directSend.groupBy({ by: ["accountId"], where: due }),
+  ]);
+  const accounts = new Set([...runs, ...directSends].map((r) => r.accountId));
+  await Promise.all([...accounts].map((accountId) => safely(() => sendForAccount(accountId, deadline), "queue")));
 }
 
 /** Takes (or renews) this server's turn to send for the account. False if another server has it. */
@@ -388,6 +391,7 @@ async function sendForAccount(accountId: string, deadline: number) {
         await safely(async () => void (goOn = await sendQueuedRun(run)), "queue");
         if (!goOn) return;
       }
+      await sendDirectBatch(accountId, deadline);
     } finally {
       await db.account.updateMany({ where: { id: accountId, sendLeaseOwner: leaseOwner }, data: { sendLeaseOwner: null, sendLeaseUntil: null } });
     }
@@ -403,17 +407,17 @@ async function holdAccount(accountId: string, until: Date, error: string) {
 
 /** When the hourly DM cap next allows a send; null if it does now. */
 async function capFreeAt(accountId: string): Promise<Date | null> {
-  const over = (await sentInLastHour(accountId, "privateRepliedAt")) - limits.dmsPerHour;
-  if (over < 0) return null;
-  // The send that has to drop out of the last hour to make room.
-  const blocking = await db.run.findFirst({
-    where: { accountId, privateRepliedAt: { gt: new Date(Date.now() - HOUR) } },
-    orderBy: { privateRepliedAt: "asc" },
-    skip: over,
-    select: { privateRepliedAt: true },
-  });
+  const cap = limits.dmsPerHour;
+  if ((await sentInLastHour(accountId, "privateRepliedAt")) < cap) return null;
+  // The send that has to drop out of the last hour to make room: the cap-th newest one.
+  const since = new Date(Date.now() - HOUR);
+  const [runs, directSends] = await Promise.all([
+    db.run.findMany({ where: { accountId, privateRepliedAt: { gt: since } }, orderBy: { privateRepliedAt: "desc" }, take: cap, select: { privateRepliedAt: true } }),
+    db.directSend.findMany({ where: { accountId, channel: "DM", sentAt: { gt: since } }, orderBy: { sentAt: "desc" }, take: cap, select: { sentAt: true } }),
+  ]);
+  const times = [...runs.map((r) => r.privateRepliedAt!.getTime()), ...directSends.map((d) => d.sentAt!.getTime())].sort((a, b) => b - a);
   // At least a minute, so a long queue isn't rewritten for every single slot that frees up.
-  return new Date(Math.max((blocking?.privateRepliedAt?.getTime() ?? 0) + HOUR, Date.now() + MINUTE));
+  return new Date(Math.max((times[cap - 1] ?? 0) + HOUR, Date.now() + MINUTE));
 }
 
 /** Ends a send attempt. Does nothing if the person's tap has moved the run on in the meantime (see continueRun). */
@@ -442,7 +446,12 @@ async function isDuplicate(run: Run) {
 }
 
 async function sentInLastHour(accountId: string, field: "privateRepliedAt" | "publicRepliedAt") {
-  return db.run.count({ where: { accountId, [field]: { gt: new Date(Date.now() - HOUR) } } });
+  const since = new Date(Date.now() - HOUR);
+  const [runs, directSends] = await Promise.all([
+    db.run.count({ where: { accountId, [field]: { gt: since } } }),
+    db.directSend.count({ where: { accountId, channel: field === "privateRepliedAt" ? "DM" : "PUBLIC", sentAt: { gt: since } } }),
+  ]);
+  return runs + directSends;
 }
 
 /** Returns false if nothing more can be sent for this account right now. */
@@ -504,6 +513,129 @@ async function sendQueuedRun(run: Run & { account: Account; automation: Automati
     }
   }
   return true;
+}
+
+// ---------------------------------------------------------------- link sent by hand to everyone (see direct-send.ts)
+
+/** One batch of the account's direct sends, under the same lease, gap and hourly caps as the automation's own. */
+async function sendDirectBatch(accountId: string, deadline: number) {
+  for (const channel of ["DM", "PUBLIC"] as const) {
+    const due = await db.directSend.findMany({
+      where: { accountId, channel, state: "QUEUED", nextAttemptAt: { lte: new Date() } },
+      orderBy: [{ expiresAt: "asc" }, { id: "asc" }], // whoever can't be messaged soon goes first
+      take: channel === "DM" ? 25 : 5,
+      include: { account: true },
+    });
+    for (const item of due) {
+      if (Date.now() >= deadline || !(await takeLease(accountId))) return;
+      let goOn = false; // an unexpected error ends the batch; the item is picked up again later
+      await safely(async () => void (goOn = await sendDirect(item)), "direct send");
+      if (!goOn) break;
+    }
+  }
+}
+
+/** Returns false if nothing more can be sent on this channel right now. */
+async function sendDirect(item: DirectSend & { account: Account }): Promise<boolean> {
+  const { account } = item;
+  const claimed = await db.directSend.updateMany({ where: { id: item.id, state: "QUEUED" }, data: { state: "SENDING" } });
+  if (claimed.count === 0) return true;
+
+  const privateReply = item.channel === "DM" && !item.dmUserId;
+  const finish = (data: Prisma.DirectSendUpdateInput) => db.directSend.update({ where: { id: item.id }, data });
+  /** Ends it without a DM; the comment's run shows why. */
+  const giveUp = async (state: "EXPIRED" | "FAILED", error: string, attempts = item.attempts) => {
+    await finish({ state, error, attempts });
+    if (privateReply) await db.run.updateMany({ where: { commentId: item.commentId, state: "DIRECT" }, data: { state, error } });
+    return true;
+  };
+  const pause = async (until: Date, error: string, attempts = item.attempts) => {
+    await finish({ state: "QUEUED", nextAttemptAt: until, error, attempts });
+    await db.directSend.updateMany({
+      where: { accountId: account.id, channel: item.channel, state: "QUEUED", nextAttemptAt: { lt: until } },
+      data: { nextAttemptAt: until, error },
+    });
+    return false;
+  };
+  const inMinutes = (n: number) => new Date(Date.now() + n * MINUTE);
+
+  if (item.expiresAt.getTime() <= Date.now()) return giveUp("EXPIRED", "Instagram's window for messaging this person closed before the send");
+  if (account.status !== "ACTIVE") return pause(inMinutes(10), "Instagram account needs to be reconnected");
+  if (item.channel === "DM") {
+    const freeAt = await capFreeAt(account.id);
+    if (freeAt) return pause(freeAt, "Waiting: hourly DM limit reached");
+  } else if ((await sentInLastHour(account.id, "publicRepliedAt")) >= limits.publicRepliesPerHour) {
+    return pause(inMinutes(5), "Waiting: hourly public reply limit reached");
+  }
+  // The automation may have used up this comment's only DM in the meantime.
+  if (privateReply && (await db.run.count({ where: { commentId: item.commentId, privateRepliedAt: { not: null } } }))) {
+    await finish({ state: "SKIPPED", error: "The automation already sent the DM for this comment" });
+    return true;
+  }
+
+  const wait = (lastSendAt.get(account.id) ?? 0) + limits.minGapMs - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastSendAt.set(account.id, Date.now());
+
+  let recipientId: string | undefined;
+  try {
+    const token = await tokenFor(account);
+    if (item.channel === "PUBLIC") await replyToComment(token, item.commentId, item.text);
+    else recipientId = await sendLinkDm(token, item.dmUserId ? { id: item.dmUserId } : { comment_id: item.commentId }, item);
+  } catch (err) {
+    const attempts = item.attempts + 1;
+    if (err instanceof GraphError && err.isAuth) {
+      await markReconnect(account.id);
+      return pause(inMinutes(10), "Instagram account needs to be reconnected");
+    }
+    if (err instanceof GraphError && err.isRateLimit) return pause(inMinutes(Math.min(attempts, 8) * 15), "Instagram rate limit, retrying later", attempts);
+    trace(`direct ${item.channel} failed (attempt ${attempts}): ${forLog(errorText(err))}`);
+    if ((!(err instanceof GraphError) || err.isTransient) && attempts < MAX_TRANSIENT_RETRIES) {
+      await finish({ state: "QUEUED", nextAttemptAt: inMinutes(2 ** attempts), attempts, error: errorText(err) });
+      return true;
+    }
+    return giveUp("FAILED", errorText(err), attempts);
+  }
+
+  await finish({ state: "SENT", sentAt: new Date(), error: null });
+  if (privateReply) {
+    // The comment's run now counts as delivered, so "once per person" and the activity list know about it.
+    // privateRepliedAt stays empty: this DM is already counted towards the hourly cap as a direct send.
+    const done = { state: "DELIVERED", error: null, ...(recipientId ? { dmUserId: recipientId } : {}) };
+    await db.run.upsert({
+      where: { commentId: item.commentId },
+      update: done,
+      create: {
+        ...done,
+        accountId: account.id,
+        automationId: item.automationId,
+        commentId: item.commentId,
+        commentText: item.commentText,
+        mediaId: item.mediaId,
+        igsid: item.igsid,
+        username: item.username,
+        createdAt: item.commentedAt,
+      },
+    });
+  } else if (item.channel === "DM") {
+    await db.run.updateMany({
+      where: { automationId: item.automationId, igsid: item.igsid, state: { in: ["PRIVATE_REPLIED", "AWAITING_FOLLOW"] } },
+      data: { state: "DELIVERED", error: null },
+    });
+  }
+  return true;
+}
+
+/** Message with the link as a button; if Instagram refuses that format, the link as plain text. */
+async function sendLinkDm(token: string, to: Recipient, { text, url, buttonLabel }: DirectSend) {
+  try {
+    const buttons: Button[] = [{ type: "web_url", title: buttonLabel, url }];
+    const res = await sendMessage(token, to, { attachment: { type: "template", payload: { template_type: "button", text, buttons } } });
+    return res.recipient_id;
+  } catch (err) {
+    if (!(err instanceof GraphError) || err.isAuth || err.isRateLimit || err.isTransient) throw err;
+    return (await sendMessage(token, to, { text: `${text}\n\n${url}` })).recipient_id;
+  }
 }
 
 /** A nice-to-have: failing never blocks the DM, unless the login turns out to be dead (then it throws). */

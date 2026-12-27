@@ -23,7 +23,7 @@ export type FeedRun = {
 
 const FILTERS: { key: string; label: string; states: string[] | null }[] = [
   { key: "all", label: "All", states: null },
-  { key: "progress", label: "In progress", states: ["QUEUED", "SENDING", "PRIVATE_REPLIED", "AWAITING_FOLLOW"] },
+  { key: "progress", label: "In progress", states: ["QUEUED", "SENDING", "DIRECT", "PRIVATE_REPLIED", "AWAITING_FOLLOW"] },
   { key: "delivered", label: "Delivered", states: ["DELIVERED"] },
   { key: "stopped", label: "Didn't finish", states: ["EXPIRED", "ABANDONED"] },
   { key: "failed", label: "Failed", states: ["FAILED"] },

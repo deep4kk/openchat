@@ -54,7 +54,7 @@ globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
       to: body.recipient,
       text: m.text ?? m.attachment?.payload?.text ?? m.attachment?.payload?.elements?.[0]?.title,
       buttons: (m.attachment?.payload?.buttons ?? m.attachment?.payload?.elements?.[0]?.buttons)?.map((b: { title: string }) => b.title),
-      urls: m.attachment?.payload?.elements?.[0]?.buttons?.map((b: { url?: string }) => b.url),
+      urls: (m.attachment?.payload?.buttons ?? m.attachment?.payload?.elements?.[0]?.buttons)?.map((b: { url?: string }) => b.url),
       tapPayload: m.quick_replies?.[0]?.payload ?? m.attachment?.payload?.buttons?.[0]?.payload,
       format: m.attachment?.payload?.template_type ?? (m.quick_replies ? "quick_reply" : "text"),
     });
@@ -69,6 +69,7 @@ globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
 const { db } = await import("../src/lib/db.ts");
 const { encrypt } = await import("../src/lib/crypto.ts");
 const { handleWebhook, processQueue, queueExistingComments, retryAttachedButton } = await import("../src/lib/engine.ts");
+const { previewDirectSend, startDirectSend, directSendStatus } = await import("../src/lib/direct-send.ts");
 const { shouldDrainHere } = await import("../src/lib/worker.ts");
 const { toRow, defaults } = await import("../src/lib/automation-schema.ts");
 const { clickUrl, tapPayload } = await import("../src/lib/links.ts");
@@ -758,5 +759,119 @@ describe("people still get their link", () => {
     await db.automation.update({ where: { id: automationId }, data: { active: true } });
     await tap("M2", tapPayload("GATE", id));
     assert.equal((await run("C1")).state, "DELIVERED");
+  });
+});
+
+describe("sending a link by hand to everyone who commented", () => {
+  const URL2 = "https://shop.test/kit";
+  const input = { url: URL2, message: "Here it is", buttonLabel: "Get it", publicReplies: [] as string[] };
+  const account = () => db.account.findUniqueOrThrow({ where: { id: accountId } });
+  const listed = (id: string, from: string, daysAgo = 0) => ({ id, text: "link", timestamp: new Date(Date.now() - daysAgo * 864e5).toISOString(), from: { id: from, username: from.toLowerCase() } });
+
+  /** TAPPED tapped (stuck at the follow gate), SILENT only got the opener, WAITING is still queued. */
+  async function scene() {
+    await makeAutomation({ askToFollow: true });
+    await comment("T1", "link", { from: "TAPPED" });
+    await comment("S1", "link", { from: "SILENT" });
+    await drain();
+    await tap("M1", tapPayload("GATE", (await run("T1")).id), "TAPPED");
+    await comment("W1", "link", { from: "WAITING" });
+    existing = [listed("T1", "TAPPED"), listed("S1", "SILENT"), listed("W1", "WAITING"), listed("N1", "MISSED"), listed("O1", "OLD", 9), listed("B1", "BIZ")];
+    take();
+  }
+
+  test("preview counts each group and changes nothing", async () => {
+    await scene();
+    const p = await previewDirectSend(await account(), automationId, URL2);
+    assert.deepEqual([p!.people, p!.window, p!.reply, p!.unreachable, p!.already], [5, 1, 2, 2, 0]);
+    assert.equal(await db.directSend.count(), 0);
+    assert.equal((await run("W1")).state, "QUEUED");
+    assert.deepEqual(take(), []);
+  });
+
+  test("reachable people get the link once, without the follow gate; repeating sends nothing", async () => {
+    await scene();
+    assert.deepEqual(await startDirectSend(await account(), automationId, input), { dms: 3, publicReplies: 0 });
+    await drain();
+    await drain();
+    const out = take();
+    assert.deepEqual(out.map((o) => JSON.stringify(o.to)).sort(), ['{"comment_id":"N1"}', '{"comment_id":"W1"}', '{"id":"TAPPED"}']);
+    assert.ok(out.every((o) => o.kind === "dm" && o.urls?.[0] === URL2 && o.text === "Here it is"));
+    for (const id of ["T1", "W1", "N1"]) assert.equal((await run(id)).state, "DELIVERED");
+    assert.deepEqual(await startDirectSend(await account(), automationId, input), { dms: 0, publicReplies: 0 });
+    await drain();
+    assert.deepEqual(take(), []);
+  });
+
+  test("a second comment lets someone who never tapped be reached", async () => {
+    await scene();
+    existing.push(listed("S2", "SILENT"));
+    await startDirectSend(await account(), automationId, input);
+    await drain();
+    assert.ok(take().some((o) => JSON.stringify(o.to) === '{"comment_id":"S2"}'));
+  });
+
+  test("someone dropped while the automation was paused can still be reached", async () => {
+    await scene();
+    await db.automation.update({ where: { id: automationId }, data: { active: false } });
+    await drain();
+    assert.equal((await run("W1")).state, "ABANDONED");
+    await startDirectSend(await account(), automationId, input);
+    await drain();
+    assert.ok(take().some((o) => JSON.stringify(o.to) === '{"comment_id":"W1"}'));
+  });
+
+  test("an interrupted start can be repeated without losing anyone", async () => {
+    await scene();
+    await db.run.update({ where: { commentId: "W1" }, data: { state: "DIRECT" } }); // held, but never queued
+    assert.equal((await startDirectSend(await account(), automationId, input))!.dms, 3);
+  });
+
+  test("a closed 24h window isn't used", async () => {
+    await scene();
+    await db.run.update({ where: { commentId: "T1" }, data: { lastUserMessageAt: new Date(Date.now() - 25 * 3600e3) } });
+    const p = await previewDirectSend(await account(), automationId, URL2);
+    assert.deepEqual([p!.window, p!.unreachable], [0, 3]);
+  });
+
+  test("a window that closes while waiting is not messaged", async () => {
+    await scene();
+    await startDirectSend(await account(), automationId, input);
+    await db.directSend.updateMany({ data: { expiresAt: new Date(0) } });
+    await drain();
+    assert.deepEqual(take(), []);
+    assert.deepEqual((await directSendStatus(accountId, automationId)).DM, { EXPIRED: 3 });
+    assert.equal((await run("W1")).state, "EXPIRED");
+  });
+
+  test("the rest get a public reply only when asked for", async () => {
+    await scene();
+    assert.deepEqual(await startDirectSend(await account(), automationId, { ...input, publicReplies: ["Comment again"] }), { dms: 3, publicReplies: 2 });
+    await drain();
+    assert.equal(take().filter((o) => o.kind === "public_reply" && o.text === "Comment again").length, 2);
+  });
+
+  test("shares the hourly DM cap with the automation", async () => {
+    await scene(); // two opening DMs sent
+    process.env.MAX_DMS_PER_HOUR = "3";
+    await startDirectSend(await account(), automationId, input);
+    await drain();
+    assert.equal(take().length, 1);
+    assert.deepEqual((await directSendStatus(accountId, automationId)).DM, { SENT: 1, QUEUED: 2 });
+  });
+
+  test("rate limits hold the send, and a refused button falls back to plain text", async () => {
+    await scene();
+    await startDirectSend(await account(), automationId, input);
+    failures = [{ match: "/me/messages", times: 1, status: 400, code: 4 }];
+    await drain();
+    assert.deepEqual(take(), []);
+    assert.deepEqual((await directSendStatus(accountId, automationId)).DM, { QUEUED: 3 });
+    failures = [{ match: "/me/messages", times: 1, status: 400, code: 100 }];
+    await db.directSend.updateMany({ data: { nextAttemptAt: new Date(0) } });
+    await processQueue();
+    const out = take();
+    assert.equal(out.length, 3);
+    assert.equal(out[0].text, `Here it is\n\n${URL2}`);
   });
 });

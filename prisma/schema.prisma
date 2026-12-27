@@ -35,6 +35,7 @@ model Account {
   updatedAt      DateTime     @updatedAt
   automations    Automation[]
   runs           Run[]
+  directSends    DirectSend[]
   allowedAs      AllowedClaim[]
 }
 
@@ -98,6 +99,7 @@ model Automation {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
   runs            Run[]
+  directSends     DirectSend[]
 
   @@index([accountId, active])
 }
@@ -117,7 +119,7 @@ model Run {
   /// The same person's ID in DMs, when Instagram reports a different one there than on the comment
   dmUserId     String?
   username     String?
-  /// "QUEUED" | "SENDING" | "PRIVATE_REPLIED" | "AWAITING_FOLLOW" | "DELIVERED" | "ABANDONED" | "EXPIRED" | "FAILED"
+  /// "QUEUED" | "SENDING" | "DIRECT" (a DirectSend handles it) | "PRIVATE_REPLIED" | "AWAITING_FOLLOW" | "DELIVERED" | "ABANDONED" | "EXPIRED" | "FAILED"
   state        String
   followAttempts Int      @default(0)
   /// When the queue may next try the public reply + opening DM
@@ -143,6 +145,44 @@ model Run {
   @@index([accountId, createdAt])
   @@index([accountId, dmUserId])
   @@index([automationId, createdAt])
+}
+
+/// One person in a "send a link to everyone who commented" send, started by hand from an automation's page.
+model DirectSend {
+  id           String     @id @default(cuid())
+  accountId    String
+  account      Account    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  automationId String
+  automation   Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  /// "DM" | "PUBLIC" (a public reply, for people Instagram doesn't allow a DM to)
+  channel      String
+  /// Instagram-scoped ID of the commenter
+  igsid        String
+  username     String?
+  /// Set when the person's 24h window is open; otherwise the DM is the private reply to commentId
+  dmUserId     String?
+  commentId    String
+  commentText  String
+  commentedAt  DateTime
+  mediaId      String
+  text         String
+  url          String
+  buttonLabel  String
+  /// "QUEUED" | "SENDING" | "SENT" | "SKIPPED" | "EXPIRED" | "FAILED"
+  state        String     @default("QUEUED")
+  /// Instagram refuses the message after this
+  expiresAt    DateTime
+  nextAttemptAt DateTime  @default(now())
+  attempts     Int        @default(0)
+  sentAt       DateTime?
+  error        String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  /// Nobody gets the same link twice, however often the send is started
+  @@unique([automationId, igsid, url, channel])
+  @@index([state, nextAttemptAt])
+  @@index([accountId, channel, sentAt])
 }
 
 /// Webhook message IDs already handled (Meta retries deliveries).
