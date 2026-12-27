@@ -16,6 +16,7 @@
  *  - A revoked token pauses the account until its owner logs in again.
  *  - Everything after the opener is a direct answer to the user's own tap.
  */
+import { randomUUID } from "node:crypto";
 import type { Account, Automation, Run } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import { db } from "./db";
@@ -323,42 +324,96 @@ export async function queueExistingComments(account: Account, automationId: stri
 
 // ---------------------------------------------------------------- queue
 
-let queueRunning = false;
+/** A server's turn to send for an account. Renewed before every send; only runs out if the server dies. */
+const LEASE_MS = 2 * MINUTE;
+const leaseOwner = randomUUID();
+/** Accounts this process is sending for right now. */
+const sending = new Set<string>();
 let lastCleanup = 0;
 const lastSendAt = new Map<string, number>();
 
-/** Sends due queued runs. Called on an interval by the worker; safe to call concurrently. */
-export async function processQueue() {
-  if (queueRunning) return;
-  queueRunning = true;
-  try {
-    const now = Date.now();
-    await db.run.updateMany({
-      where: { state: "QUEUED", createdAt: { lt: new Date(now - PRIVATE_REPLY_WINDOW) } },
-      data: { state: "EXPIRED", error: "Could not send within Instagram's 7-day reply window" },
-    });
-    // Recover runs left mid-send by a crash or restart.
-    await db.run.updateMany({
-      where: { state: "SENDING", updatedAt: { lt: new Date(now - 5 * MINUTE) } },
-      data: { state: "QUEUED" },
-    });
-    if (now - lastCleanup > HOUR) {
-      lastCleanup = now;
-      await db.processedEvent.deleteMany({ where: { createdAt: { lt: new Date(now - 7 * DAY) } } });
-    }
+/**
+ * Sends due queued runs. Called on an interval by the worker; safe to call concurrently.
+ * No send is started after `deadline`: serverless hosts kill the function soon after it.
+ */
+export async function processQueue(deadline = Infinity) {
+  const now = Date.now();
+  await db.run.updateMany({
+    where: { state: "QUEUED", createdAt: { lt: new Date(now - PRIVATE_REPLY_WINDOW) } },
+    data: { state: "EXPIRED", error: "Could not send within Instagram's 7-day reply window" },
+  });
+  // Recover runs left mid-send by a crash or restart.
+  await db.run.updateMany({
+    where: { state: "SENDING", updatedAt: { lt: new Date(now - 5 * MINUTE) } },
+    data: { state: "QUEUED" },
+  });
+  if (now - lastCleanup > HOUR) {
+    lastCleanup = now;
+    await db.processedEvent.deleteMany({ where: { createdAt: { lt: new Date(now - 7 * DAY) } } });
+  }
 
-    const due = await db.run.findMany({
-      where: { state: "QUEUED", nextAttemptAt: { lte: new Date() } },
-      orderBy: { nextAttemptAt: "asc" },
-      take: 25,
-      include: { account: true, automation: true },
-    });
-    for (const run of due) {
-      await safely(() => sendQueuedRun(run), "queue");
+  // Each account has its own queue, so a backlog on one never holds up another.
+  const accounts = await db.run.groupBy({ by: ["accountId"], where: { state: "QUEUED", nextAttemptAt: { lte: new Date() } } });
+  await Promise.all(accounts.map(({ accountId }) => safely(() => sendForAccount(accountId, deadline), "queue")));
+}
+
+/** Takes (or renews) this server's turn to send for the account. False if another server has it. */
+async function takeLease(accountId: string) {
+  const { count } = await db.account.updateMany({
+    where: { id: accountId, OR: [{ sendLeaseOwner: leaseOwner }, { sendLeaseUntil: null }, { sendLeaseUntil: { lt: new Date() } }] },
+    data: { sendLeaseOwner: leaseOwner, sendLeaseUntil: new Date(Date.now() + LEASE_MS) },
+  });
+  return count > 0;
+}
+
+/**
+ * Sends one batch of an account's due runs. Only one server at a time does this per account: on Vercel
+ * many run at once, and together they would ignore the minimum gap and overshoot the hourly cap.
+ */
+async function sendForAccount(accountId: string, deadline: number) {
+  if (sending.has(accountId)) return;
+  sending.add(accountId);
+  try {
+    if (!(await takeLease(accountId))) return;
+    try {
+      const due = await db.run.findMany({
+        where: { accountId, state: "QUEUED", nextAttemptAt: { lte: new Date() } },
+        orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }],
+        take: 25,
+        include: { account: true, automation: true },
+      });
+      for (const run of due) {
+        if (Date.now() >= deadline || !(await takeLease(accountId))) return;
+        let goOn = true;
+        await safely(async () => void (goOn = await sendQueuedRun(run)), "queue");
+        if (!goOn) return;
+      }
+    } finally {
+      await db.account.updateMany({ where: { id: accountId, sendLeaseOwner: leaseOwner }, data: { sendLeaseOwner: null, sendLeaseUntil: null } });
     }
   } finally {
-    queueRunning = false;
+    sending.delete(accountId);
   }
+}
+
+/** Makes everything the account has due wait until `until`, with the reason shown on the dashboard. */
+async function holdAccount(accountId: string, until: Date, error: string) {
+  await db.run.updateMany({ where: { accountId, state: "QUEUED", nextAttemptAt: { lt: until } }, data: { nextAttemptAt: until, error } });
+}
+
+/** When the hourly DM cap next allows a send; null if it does now. */
+async function capFreeAt(accountId: string): Promise<Date | null> {
+  const over = (await sentInLastHour(accountId, "privateRepliedAt")) - limits.dmsPerHour;
+  if (over < 0) return null;
+  // The send that has to drop out of the last hour to make room.
+  const blocking = await db.run.findFirst({
+    where: { accountId, privateRepliedAt: { gt: new Date(Date.now() - HOUR) } },
+    orderBy: { privateRepliedAt: "asc" },
+    skip: over,
+    select: { privateRepliedAt: true },
+  });
+  // At least a minute, so a long queue isn't rewritten for every single slot that frees up.
+  return new Date(Math.max((blocking?.privateRepliedAt?.getTime() ?? 0) + HOUR, Date.now() + MINUTE));
 }
 
 /** Ends a send attempt. Does nothing if the person's tap has moved the run on in the meantime (see continueRun). */
@@ -390,30 +445,36 @@ async function sentInLastHour(accountId: string, field: "privateRepliedAt" | "pu
   return db.run.count({ where: { accountId, [field]: { gt: new Date(Date.now() - HOUR) } } });
 }
 
-async function sendQueuedRun(run: Run & { account: Account; automation: Automation }) {
+/** Returns false if nothing more can be sent for this account right now. */
+async function sendQueuedRun(run: Run & { account: Account; automation: Automation }): Promise<boolean> {
   // Claim it so no other worker sends the same run.
   const claimed = await db.run.updateMany({ where: { id: run.id, state: "QUEUED" }, data: { state: "SENDING" } });
-  if (claimed.count === 0) return;
+  if (claimed.count === 0) return true;
 
   const { account } = run;
   const automation = parseAutomation(run.automation);
 
   if (!automation.active) {
     await finishSending(run.id, { state: "ABANDONED", error: "Automation was paused before sending" });
-    return;
+    return true;
   }
   if (automation.oncePerUser && (await isDuplicate(run))) {
     await db.run.deleteMany({ where: { id: run.id, state: "SENDING" } });
-    return trace("queued comment dropped: this person already has a run (once per person)");
+    trace("queued comment dropped: this person already has a run (once per person)");
+    return true;
   }
-  if (account.status !== "ACTIVE") {
-    await requeue(run.id, 10 * MINUTE, { error: "Instagram account needs to be reconnected" });
-    return;
-  }
-  if ((await sentInLastHour(account.id, "privateRepliedAt")) >= limits.dmsPerHour) {
-    await requeue(run.id, jitter(5 * MINUTE, 10 * MINUTE), { error: "Waiting: hourly DM limit reached" });
-    return;
-  }
+  /** Puts this run back and holds the rest of the account's queue with it. */
+  const pause = async (until: Date, error: string, data: Prisma.RunUpdateManyMutationInput = {}) => {
+    await finishSending(run.id, { ...data, state: "QUEUED", nextAttemptAt: until, error });
+    await holdAccount(account.id, until, error);
+    trace(`sending paused for ${Math.ceil((until.getTime() - Date.now()) / MINUTE)} min: ${error}`);
+    return false;
+  };
+  const inMinutes = (n: number) => new Date(Date.now() + n * MINUTE);
+
+  if (account.status !== "ACTIVE") return pause(inMinutes(10), "Instagram account needs to be reconnected");
+  const freeAt = await capFreeAt(account.id);
+  if (freeAt) return pause(freeAt, "Waiting: hourly DM limit reached");
 
   const wait = (lastSendAt.get(account.id) ?? 0) + limits.minGapMs - Date.now();
   if (wait > 0) await sleep(wait);
@@ -421,39 +482,41 @@ async function sendQueuedRun(run: Run & { account: Account; automation: Automati
 
   try {
     const token = await tokenFor(account);
-
-    if (
-      automation.publicReplyEnabled &&
-      !run.publicRepliedAt &&
-      (await sentInLastHour(account.id, "publicRepliedAt")) < limits.publicRepliesPerHour
-    ) {
-      const reply = pickRandom(automation.publicReplies);
-      if (reply) {
-        try {
-          await replyToComment(token, run.commentId, reply);
-          await db.run.update({ where: { id: run.id }, data: { publicRepliedAt: new Date() } });
-        } catch (err) {
-          // The public reply is a nice-to-have; never let it block the DM (unless the token is dead).
-          if (err instanceof GraphError && err.isAuth) throw err;
-          console.warn("[autodm] public reply skipped", errorText(err));
-        }
-      }
-    }
-
+    // Public reply first, then the DM. If the DM is refused, the pause below stops further replies too.
+    await sendPublicReply(token, run, automation);
     const dmUserId = await sendOpener(token, run, automation);
     await finishSending(run.id, { state: "PRIVATE_REPLIED", privateRepliedAt: new Date(), error: null, ...(dmUserId ? { dmUserId } : {}) });
   } catch (err) {
     const attempts = run.sendAttempts + 1;
     if (err instanceof GraphError && err.isAuth) {
       await markReconnect(account.id);
-      await requeue(run.id, 10 * MINUTE, { error: "Instagram account needs to be reconnected" });
-    } else if (err instanceof GraphError && err.isRateLimit) {
-      await requeue(run.id, Math.min(attempts, 8) * 15 * MINUTE, { sendAttempts: attempts, error: `Instagram rate limit, retrying later` });
-    } else if ((!(err instanceof GraphError) || err.isTransient) && attempts < MAX_TRANSIENT_RETRIES) {
+      return pause(inMinutes(10), "Instagram account needs to be reconnected");
+    }
+    if (err instanceof GraphError && err.isRateLimit) {
+      // The limit is on the account, so the next comment would be refused too.
+      return pause(inMinutes(Math.min(attempts, 8) * 15), "Instagram rate limit, retrying later", { sendAttempts: attempts });
+    }
+    trace(`opening DM failed (attempt ${attempts}): ${forLog(errorText(err))}`);
+    if ((!(err instanceof GraphError) || err.isTransient) && attempts < MAX_TRANSIENT_RETRIES) {
       await requeue(run.id, 2 ** attempts * MINUTE, { sendAttempts: attempts, error: errorText(err) });
     } else {
       await finishSending(run.id, { state: "FAILED", sendAttempts: attempts, error: errorText(err) });
     }
+  }
+  return true;
+}
+
+/** A nice-to-have: failing never blocks the DM, unless the login turns out to be dead (then it throws). */
+async function sendPublicReply(token: string, run: Run, automation: ParsedAutomation) {
+  if (!automation.publicReplyEnabled || run.publicRepliedAt) return;
+  const reply = pickRandom(automation.publicReplies);
+  if (!reply || (await sentInLastHour(run.accountId, "publicRepliedAt")) >= limits.publicRepliesPerHour) return;
+  try {
+    await replyToComment(token, run.commentId, reply);
+    await db.run.update({ where: { id: run.id }, data: { publicRepliedAt: new Date() } });
+  } catch (err) {
+    if (err instanceof GraphError && err.isAuth) throw err;
+    console.warn("[autodm] public reply skipped", forLog(errorText(err)));
   }
 }
 

@@ -69,6 +69,7 @@ globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
 const { db } = await import("../src/lib/db.ts");
 const { encrypt } = await import("../src/lib/crypto.ts");
 const { handleWebhook, processQueue, queueExistingComments, retryAttachedButton } = await import("../src/lib/engine.ts");
+const { shouldDrainHere } = await import("../src/lib/worker.ts");
 const { toRow, defaults } = await import("../src/lib/automation-schema.ts");
 const { clickUrl, tapPayload } = await import("../src/lib/links.ts");
 const { mayLogIn } = await import("../src/lib/allowlist.ts");
@@ -586,6 +587,85 @@ describe("account safety", () => {
     const r = await run("C1");
     assert.equal(r.state, "FAILED");
     assert.match(r.error ?? "", /mock error 10/);
+  });
+});
+
+describe("busy queue", () => {
+  const people = async (n: number, prefix = "P") => {
+    for (let i = 0; i < n; i++) await comment(`${prefix}${i}`, "link", { from: `${prefix}${i}` });
+  };
+
+  test("a rate limit on the DM stops public replies and DMs for the rest of the account's queue", async () => {
+    await makeAutomation();
+    await people(5);
+    failures = [{ match: "/me/messages", times: 99, status: 400, code: 613 }];
+    await drain();
+    assert.deepEqual(take().map((s) => s.kind), ["public_reply"], "only the refused comment got a reply; the others wait");
+    assert.equal(99 - failures[0].times, 1, "Instagram is asked once, not once per queued comment");
+    assert.equal(await db.run.count({ where: { state: "QUEUED", nextAttemptAt: { gt: new Date(Date.now() + 10 * 60_000) } } }), 5);
+
+    failures = [];
+    await drain();
+    const out = take();
+    assert.equal(out.filter((s) => s.kind === "dm").length, 5, "everyone gets their DM afterwards");
+    assert.equal(out.filter((s) => s.kind === "public_reply").length, 4, "the first comment is not replied to twice");
+  });
+
+  test("one account's backlog at its hourly cap doesn't hold up another account", async () => {
+    process.env.MAX_DMS_PER_HOUR = "1";
+    await makeAutomation();
+    await people(30);
+    const other = await db.account.create({
+      data: { igUserId: "BIZ2", username: "other", accessToken: encrypt("tok2", KEY), tokenExpiresAt: new Date(Date.now() + 50 * 864e5) },
+    });
+    try {
+      const a = await db.automation.create({ data: { ...toRow({ ...defaults, triggerType: "ANY_COMMENT", mediaIds: ["REEL2"], linkUrl: "https://my.link" }), accountId: other.id } });
+      await db.run.create({ data: { accountId: other.id, automationId: a.id, commentId: "B1", commentText: "hi", mediaId: "REEL2", igsid: "Z", state: "QUEUED" } });
+      await db.run.updateMany({ where: { accountId }, data: { nextAttemptAt: new Date(0) } });
+      await processQueue();
+      assert.equal((await run("B1")).state, "PRIVATE_REPLIED");
+      const held = await db.run.findMany({ where: { accountId, state: "QUEUED" } });
+      assert.equal(held.length, 29);
+      assert.ok(held.every((r) => /hourly DM limit/.test(r.error ?? "")), "the dashboard says why each one is waiting");
+    } finally {
+      await db.account.delete({ where: { id: other.id } });
+    }
+  });
+
+  test("only one server sends for an account at a time, and a crashed one's turn runs out", async () => {
+    await makeAutomation();
+    await people(1);
+    await db.account.update({ where: { id: accountId }, data: { sendLeaseOwner: "another server", sendLeaseUntil: new Date(Date.now() + 60_000) } });
+    await drain();
+    assert.deepEqual(take(), []);
+    await db.account.update({ where: { id: accountId }, data: { sendLeaseUntil: new Date(Date.now() - 1) } });
+    await drain();
+    assert.equal(take().filter((s) => s.kind === "dm").length, 1);
+    assert.equal((await db.account.findUniqueOrThrow({ where: { id: accountId } })).sendLeaseUntil, null);
+  });
+
+  test("no send is started after the serverless time limit", async () => {
+    await makeAutomation();
+    await people(2);
+    await db.run.updateMany({ data: { nextAttemptAt: new Date(0) } });
+    await processQueue(Date.now() - 1);
+    assert.deepEqual(take(), []);
+    assert.equal(await db.run.count({ where: { state: "QUEUED" } }), 2);
+  });
+
+  test("Vercel takes over when a separate worker was expected to send but has stopped", async () => {
+    process.env.VERCEL = "1";
+    process.env.DISABLE_VERCEL_DRAIN = "1";
+    try {
+      await makeAutomation();
+      await people(1);
+      assert.equal(await shouldDrainHere(), false, "fresh comments are the worker's job");
+      await db.run.updateMany({ data: { nextAttemptAt: new Date(Date.now() - 5 * 60_000) } });
+      assert.equal(await shouldDrainHere(), true);
+    } finally {
+      delete process.env.VERCEL;
+      delete process.env.DISABLE_VERCEL_DRAIN;
+    }
   });
 });
 

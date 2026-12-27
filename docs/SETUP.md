@@ -170,8 +170,8 @@ Until then you can still test everything locally. See *Testing without App Revie
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `MAX_DMS_PER_HOUR` | 200 | Max comment-triggered DMs per account per hour (Meta's documented ceiling is 750). |
-| `MAX_PUBLIC_REPLIES_PER_HOUR` | 100 | Max public comment replies per account per hour. Extra comments still get the DM. |
+| `MAX_DMS_PER_HOUR` | 500 | Max comment-triggered DMs per account per hour (Meta's documented ceiling is 750). |
+| `MAX_PUBLIC_REPLIES_PER_HOUR` | 200 | Max public comment replies per account per hour. Extra comments still get the DM. |
 | `MIN_SEND_GAP_MS` | 2000 | Minimum pause between two sends on the same account. |
 | `GRAPH_API_VERSION` | v23.0 | Instagram Graph API version. |
 | `APP_NAME`, `OPERATOR_NAME`, `CONTACT_EMAIL` | none | Shown on the Privacy, Terms and Data deletion pages. Needed before App Review. |

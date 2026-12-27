@@ -81,14 +81,14 @@ export const env = {
 
 /**
  * Sending limits per Instagram account. Meta documents 750 private replies/hour;
- * the defaults stay well below that so accounts are never pushed to the edge.
+ * the default stays a third below that, to leave some headroom.
  */
 export const limits = {
   get dmsPerHour() {
-    return int("MAX_DMS_PER_HOUR", 200);
+    return int("MAX_DMS_PER_HOUR", 500);
   },
   get publicRepliesPerHour() {
-    return int("MAX_PUBLIC_REPLIES_PER_HOUR", 100);
+    return int("MAX_PUBLIC_REPLIES_PER_HOUR", 200);
   },
   /** Minimum gap between two comment-triggered sends on the same account. */
   get minGapMs() {

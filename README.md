@@ -62,7 +62,7 @@ The app follows Meta's documented rules and stays well under its limits:
 |---|---|
 | One DM per comment, within 7 days | Exactly one private reply per comment; unsent ones expire before day 7 |
 | More DMs only within 24h of the user's message | Everything after the first DM is a direct answer to the user's own tap |
-| 750 private replies/hour per account (Meta's ceiling) | Paced queue, default cap **200 DMs/hour** and **100 public replies/hour**, 2s minimum gap |
+| 750 private replies/hour per account (Meta's ceiling) | Paced queue, default cap **500 DMs/hour** and **200 public replies/hour**, 2s minimum gap |
 | Rate-limit errors from Meta | Backs off (15 min and longer); never hammers |
 | Revoked/expired login | Account pauses sending and the dashboard asks to reconnect; nothing is lost for 7 days |
 | No spam | One run per person per automation by default; public replies rotate; a short human-like delay before replying |

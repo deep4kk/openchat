@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { forbidden, getAccount, isSameOrigin } from "@/lib/session";
 import { queueExistingComments } from "@/lib/engine";
 import { GraphError } from "@/lib/instagram";
-import { drainQueueFor } from "@/lib/worker";
+import { drainQueueFor, shouldDrainHere } from "@/lib/worker";
 
 // On Vercel the function keeps sending the spaced-out replies after answering (see drainQueueFor).
 export const maxDuration = 300;
@@ -20,7 +20,7 @@ export async function POST(req: Request, { params }: Ctx) {
 
   try {
     const result = await queueExistingComments(account, automation.id);
-    if (result.queued && process.env.VERCEL && process.env.DISABLE_VERCEL_DRAIN !== "1") {
+    if (result.queued && (await shouldDrainHere())) {
       after(() => drainQueueFor(280_000));
     }
     return NextResponse.json(result);
