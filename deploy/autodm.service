@@ -1,0 +1,23 @@
+[Unit]
+Description=AutoDM website and DM sender
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/autodm/env
+ConditionPathExists=/opt/autodm/current
+
+[Service]
+User=autodm
+WorkingDirectory=/opt/autodm/current
+EnvironmentFile=/etc/autodm/env
+Environment=NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 CHECKPOINT_DISABLE=1
+# Only Caddy can reach it; the internet can't talk to the app directly.
+ExecStart=/opt/autodm/bin/node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3000
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
