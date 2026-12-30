@@ -2,6 +2,9 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { getAccount, LOGIN_ERROR_COOKIE } from "@/lib/session";
 import { missingWebEnv } from "@/lib/env";
+import { Brand } from "@/components/Brand";
+import { DmPreview } from "@/components/DmPreview";
+import { defaults } from "@/lib/automation-schema";
 
 export const dynamic = "force-dynamic";
 
@@ -16,19 +19,10 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
   const sqliteOnVercel = Boolean(process.env.VERCEL) && !/^postgres(ql)?:\/\//.test(process.env.DATABASE_URL ?? "");
 
   return (
-    <main className="hero">
-      <div className="brand">
-        Auto<span>DM</span>
-      </div>
-      <h1>Turn comments into DMs, automatically</h1>
-      <p className="muted">
-        Someone comments a keyword on your reel or post. You reply publicly, DM them your link, and can ask them to follow first.
-      </p>
-      <ul className="muted">
-        <li>Keyword or any-comment triggers on one reel, several, or all posts</li>
-        <li>Randomised public comment replies</li>
-        <li>Optional &quot;follow to get the link&quot; gate</li>
-      </ul>
+    <main className="login">
+      <div className="login-text">
+      <Brand large />
+      <h1>Sends people who comment on Instagram the link they asked for</h1>
       {error && <div className="banner-error">{error}</div>}
       {deleted && <div className="banner-ok">Your account was disconnected and all its data deleted.</div>}
       {!appUrl.startsWith("https://") && (
@@ -44,13 +38,15 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
       )}
       <div>
         <a className="btn btn-primary" href="/api/auth/instagram">
-          Continue with Instagram
+          Owner log in
         </a>
       </div>
       <p className="small muted">
-        This is a personal copy for its owner&apos;s Instagram account only. Want it for yours? It&apos;s free and open
-        source: <a href="/docs">run your own copy</a> with your own Meta app and database.
+        A private tool for its owner&apos;s own accounts. Logging in happens on instagram.com; no password is ever entered here.
+        Not affiliated with Instagram or Meta.
       </p>
+      </div>
+      <DmPreview v={{ ...defaults, triggerType: "KEYWORDS", keywords: ["LINK"] }} username="yourname" />
     </main>
   );
 }
@@ -58,9 +54,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
 function SetupChecklist({ missing }: { missing: string[] }) {
   return (
     <main className="hero">
-      <div className="brand">
-        Auto<span>DM</span>
-      </div>
+      <Brand large />
       <h1>Almost there</h1>
       <p className="muted">
         These settings are empty, or too short for <code>SESSION_SECRET</code> and <code>TOKEN_ENCRYPTION_KEY</code> (32+

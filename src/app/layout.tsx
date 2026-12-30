@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { GeistSans } from "geist/font/sans";
 import "./globals.css";
 import { SiteFooter } from "@/components/SiteFooter";
 
@@ -7,13 +8,13 @@ import { SiteFooter } from "@/components/SiteFooter";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "AutoDM",
+  title: "ReplyHUB",
   description: "Auto-reply to Instagram comments and DM your link, with an optional follow gate.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" className={GeistSans.variable}>
       <body>
         {children}
         <SiteFooter />

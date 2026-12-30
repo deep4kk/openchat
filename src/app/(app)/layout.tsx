@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { sessionAccountId } from "@/lib/session";
+import { Shell } from "@/components/Shell";
 
 /**
  * Turns visitors without a session cookie away before anything is streamed (a plain redirect,
@@ -7,5 +8,5 @@ import { sessionAccountId } from "@/lib/session";
  */
 export default async function SignedInLayout({ children }: { children: React.ReactNode }) {
   if (!(await sessionAccountId())) redirect("/");
-  return children;
+  return <Shell>{children}</Shell>;
 }

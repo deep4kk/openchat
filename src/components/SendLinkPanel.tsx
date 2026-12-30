@@ -87,7 +87,7 @@ export function SendLinkPanel({ id, linkUrl, askToFollow, oncePerUser }: { id: s
   const publicCount = preview && nudge ? preview.publicTargets : 0;
 
   return (
-    <section className="card stack" style={{ marginTop: 20 }}>
+    <section className="card stack narrow">
       <div>
         <h2>Send a link to everyone who commented</h2>
         <span className="small muted">

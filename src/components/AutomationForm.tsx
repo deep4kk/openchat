@@ -59,6 +59,7 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
     initial.replyDelaySeconds >= 60 && initial.replyDelaySeconds % 60 === 0 ? "min" : "sec",
   );
   const router = useRouter();
+  const dirty = v !== initial && JSON.stringify(v) !== JSON.stringify(initial);
 
   const set = <K extends keyof AutomationInput>(key: K, value: AutomationInput[K]) => setV((prev) => ({ ...prev, [key]: value }));
   const autoName = (scope: AutomationInput["mediaScope"], picked: PickedMedia[]) => {
@@ -80,9 +81,9 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
     });
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
-      let target = "/dashboard";
+      let target = "/automations";
       if (catchUp && v.active && json.id) {
-        // The automation is saved either way; the dashboard shows how the catch-up went.
+        // The automation is saved either way; the activity page shows how the catch-up went.
         const r = await fetch(`/api/automations/${json.id}/existing-comments`, { method: "POST" });
         const out = await r.json().catch(() => ({}));
         const q: Record<string, string> = r.ok
@@ -90,7 +91,7 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
               ["queued", "tooOld", "skipped", "found", "own", "noCommenter", "notMatching", "posts"].map((k) => [k === "queued" ? "caughtUp" : k, String(out[k] ?? 0)]),
             )
           : { catchUpError: String(out.error ?? "Couldn't load the existing comments") };
-        target += `?${new URLSearchParams(q)}`;
+        target = `/activity?${new URLSearchParams(q)}`;
       }
       setSaving(false);
       // Pages behind the login are never served from the client cache, so this loads fresh data.
@@ -112,7 +113,7 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
       setConfirmDelete(false);
       return setFormError("Couldn't delete the automation. Try again.");
     }
-    router.push("/dashboard");
+    router.push("/automations");
   }
 
   return (
@@ -146,12 +147,20 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
               <div className="name-display">
                 <strong className={v.name.trim() ? "" : "muted"}>{v.name.trim() || "Untitled automation"}</strong>
                 <button type="button" className="btn btn-sm" onClick={() => setEditingName(true)}>
-                  ✎ Edit
+                  Edit
                 </button>
               </div>
             )}
             {!nameTouched && <span className="small muted">Filled in from the reel you pick. Edit it any time.</span>}
             {err("name")}
+          </div>
+          <hr />
+          <div className="section-title">
+            <div>
+              <strong>{v.active ? "On" : "Paused"}</strong>
+              <div className="small muted">{v.active ? "Answers new comments" : "New comments are ignored"}</div>
+            </div>
+            <Switch checked={v.active} onChange={(c) => set("active", c)} label="Active" />
           </div>
         </section>
 
@@ -201,8 +210,8 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
           </div>
           {v.publicReplyEnabled && (
             <div className="field">
-              <strong className="small">Reply variations</strong>
-              <span className="small muted">One is picked at random each time, so your replies don&apos;t look like spam. Empty boxes are skipped.</span>
+              <strong className="small" style={{ display: "block" }}>Reply variations</strong>
+              <span className="small muted" style={{ display: "block" }}>One is picked at random each time, so your replies don&apos;t look like spam. Empty boxes are skipped.</span>
               <ReplyVariations value={v.publicReplies} onChange={(r) => set("publicReplies", r)} />
               {err("publicReplies")}
             </div>
@@ -334,13 +343,7 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
             </div>
             <Switch checked={v.oncePerUser} onChange={(c) => set("oncePerUser", c)} label="Once per person" />
           </div>
-          <div className="section-title">
-            <h2>Active</h2>
-            <Switch checked={v.active} onChange={(c) => set("active", c)} label="Active" />
-          </div>
-        </section>
-
-        <section className="card stack">
+          <hr />
           <div className="section-title">
             <div>
               <h2>Reply to existing comments</h2>
@@ -355,13 +358,14 @@ export function AutomationForm({ id, initial, username }: { id?: string; initial
         </section>
 
         {formError && <div className="banner-error">{formError}</div>}
-        <div className="row">
+        <div className="savebar">
           <button type="button" className="btn btn-primary" disabled={saving} onClick={save}>
             {saving ? "Saving…" : id ? "Save changes" : "Create automation"}
           </button>
-          <button type="button" className="btn" onClick={() => router.push("/dashboard")}>
+          <button type="button" className="btn" onClick={() => router.push("/automations")}>
             Cancel
           </button>
+          {id && dirty && <span className="small muted">Unsaved changes</span>}
           {id && (
             <button type="button" className="btn btn-danger" disabled={saving} onClick={remove} style={{ marginLeft: "auto" }}>
               {confirmDelete ? "Click again to delete" : "Delete"}

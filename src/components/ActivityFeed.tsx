@@ -77,20 +77,19 @@ export function ActivityFeed({ runs, capped }: { runs: FeedRun[]; capped: boolea
 
   return (
     <div className="stack">
-      <div className="filters" role="group" aria-label="Filter activity">
+      <div className="segmented filters" role="group" aria-label="Filter activity">
         {FILTERS.map((f) => (
           <button
             key={f.key}
             type="button"
-            className="filter"
-            aria-pressed={filter === f.key}
+                        aria-pressed={filter === f.key}
             onClick={() => {
               setFilter(f.key);
               setPage(0);
             }}
           >
             {f.label}
-            <span className="filter-n">{counts[f.key]}</span>
+            <span className="muted">{counts[f.key]}</span>
           </button>
         ))}
       </div>
@@ -104,34 +103,25 @@ export function ActivityFeed({ runs, capped }: { runs: FeedRun[]; capped: boolea
               <div className="feed-day">{dayLabel(g.key, local)}</div>
               {g.items.map((r) => {
                 const s = STATES[r.state] ?? { label: r.state, tone: "" };
-                const who = r.username ? `@${r.username}` : r.igsid;
                 return (
                   <div key={r.id} className="feed-item">
-                    <span className={`feed-dot ${s.tone}`} aria-hidden />
-                    <div className="feed-avatar" aria-hidden>
-                      {(r.username ?? "?").charAt(0).toUpperCase()}
-                    </div>
+                    <strong>{r.username ?? r.igsid}</strong>
                     <div className="feed-body">
-                      <div className="feed-meta">
-                        <strong>{who}</strong>
-                        <span className="muted small">
-                          on <a href={`/automations/${r.automationId}`}>{r.automationName}</a>
-                        </span>
-                        <span className="muted small feed-time">
-                          <LocalTime iso={r.createdAt} mode="time" />
-                        </span>
-                      </div>
-                      <div className="feed-comment">{r.commentText}</div>
-                      <div className="row" style={{ gap: 6 }}>
-                        <span className={`pill ${s.tone}`}>
-                          {s.label}
-                          {r.followAttempts > 0 && ` · ${r.followAttempts}×`}
-                        </span>
-                        {r.followGainedAt && <span className="pill ok">New follower</span>}
-                        {r.linkClicks > 0 && <span className="pill">Clicked{r.linkClicks > 1 ? ` ${r.linkClicks}×` : ""}</span>}
-                      </div>
-                      {r.error && <div className="error">{r.error}</div>}
+                      <span className="feed-comment">{r.commentText}</span>
+                      <a href={`/automations/${r.automationId}`}>{r.automationName}</a>
+                      {r.error && <span className="error">{r.error}</span>}
                     </div>
+                    <div className="feed-state">
+                      <span className="status" data-tone={s.tone}>
+                        {s.label}
+                        {r.followAttempts > 0 && ` · ${r.followAttempts}×`}
+                      </span>
+                      {r.followGainedAt && <span className="pill ok">New follower</span>}
+                      {r.linkClicks > 0 && <span className="pill">Clicked{r.linkClicks > 1 ? ` ${r.linkClicks}×` : ""}</span>}
+                    </div>
+                    <span className="small muted feed-time">
+                      <LocalTime iso={r.createdAt} mode="time" />
+                    </span>
                   </div>
                 );
               })}

@@ -4,7 +4,7 @@
  */
 export const site = {
   get name() {
-    return process.env.APP_NAME || "AutoDM";
+    return process.env.APP_NAME || "ReplyHUB";
   },
   get operator() {
     return process.env.OPERATOR_NAME || `the operator of ${site.name}`;

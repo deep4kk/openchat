@@ -972,3 +972,22 @@ describe("sending a link by hand to everyone who commented", () => {
     assert.equal(out[0].text, `Here it is\n\n${URL2}`);
   });
 });
+
+describe("statistics", () => {
+  test("activity per hour adds up, for this account and period only", async () => {
+    const { hourlyActivity, overview } = await import("../src/lib/stats.ts");
+    await makeAutomation({ triggerType: "ANY_COMMENT", name: "Comment SHIP for it" });
+    const hour = Math.floor(Date.now() / 3600e3) * 3600e3 - 5 * 3600e3;
+    const add = (id: string, at: number, over: object = {}) =>
+      db.run.create({ data: { accountId, automationId, commentId: id, commentText: "x", mediaId: "REEL1", igsid: id, state: "PRIVATE_REPLIED", createdAt: new Date(at), ...over } });
+    await add("s1", hour, { state: "DELIVERED", followGainedAt: new Date() });
+    await add("s2", hour + 3599e3);
+    await add("s3", hour + 3600e3);
+    await add("s4", hour - 40 * 864e5, { state: "DELIVERED" });
+    assert.deepEqual(await hourlyActivity(accountId), [[hour, 2, 1, 1], [hour + 3600e3, 1, 0, 0]]);
+    assert.deepEqual(await hourlyActivity("someone-else"), []);
+    const { all, top } = await overview(accountId);
+    assert.deepEqual([all.runs, all.delivered], [4, 2]);
+    assert.deepEqual([top[0].delivered, top[0].runs, top[0].word], [1, 3, "SHIP"]);
+  });
+});

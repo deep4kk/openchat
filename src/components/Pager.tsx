@@ -2,7 +2,7 @@
 
 export const PAGE_SIZES = [10, 15, 25, 50, 100];
 
-/** "Rows per page" picker plus previous/next, for lists paged in the browser. */
+/** "Per page" picker plus previous/next, for lists paged in the browser. */
 export function Pager({
   total,
   page,
@@ -22,8 +22,8 @@ export function Pager({
   return (
     <div className="pager">
       <label className="row small muted" style={{ gap: 8 }}>
-        Rows
-        <select className="select-sm" value={size} onChange={(e) => onSize(Number(e.target.value))} aria-label="Rows per page">
+        Per page
+        <select className="select-sm" value={size} onChange={(e) => onSize(Number(e.target.value))} aria-label="Per page">
           {PAGE_SIZES.map((n) => (
             <option key={n} value={n}>
               {n}

@@ -3,7 +3,7 @@ import { LocalTime } from "./LocalTime";
 
 export const STATES: Record<string, { label: string; tone: string }> = {
   QUEUED: { label: "Queued", tone: "" },
-  SENDING: { label: "Sending…", tone: "" },
+  SENDING: { label: "Sending", tone: "" },
   DIRECT: { label: "Link queued", tone: "" },
   EXPIRED: { label: "Expired (7-day limit)", tone: "warn" },
   PRIVATE_REPLIED: { label: "DM sent, waiting for tap", tone: "" },

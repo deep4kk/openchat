@@ -1,6 +1,7 @@
 import { requireAccount } from "@/lib/session";
 import { defaults } from "@/lib/automation-schema";
-import { Topbar } from "@/components/Topbar";
+import Link from "next/link";
+import { Icon } from "@/components/Icons";
 import { ImportForm } from "@/components/ImportForm";
 
 export const metadata = { title: "Import automations" };
@@ -8,9 +9,12 @@ export const metadata = { title: "Import automations" };
 export default async function ImportAutomations() {
   const account = await requireAccount();
   return (
-    <main className="container">
-      <Topbar account={account} />
-      <h1 style={{ marginBottom: 20 }}>Import automations</h1>
+    <>
+      <Link href="/automations" className="back">
+        <Icon name="back" size={16} />
+        Automations
+      </Link>
+      <h1>Import automations</h1>
       <ImportForm
         username={account.username}
         initial={{
@@ -28,6 +32,6 @@ export default async function ImportAutomations() {
           followOnFail: defaults.followOnFail,
         }}
       />
-    </main>
+    </>
   );
 }

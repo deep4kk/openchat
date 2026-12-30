@@ -10,7 +10,7 @@ type Item = Pick<PlanItem, "row" | "permalink" | "name" | "status" | "note">;
 
 const STATUS: Record<Item["status"], { label: string; tone: string }> = {
   ready: { label: "Will be imported", tone: "ok" },
-  exists: { label: "Already in AutoDM", tone: "" },
+  exists: { label: "Already in ReplyHUB", tone: "" },
   not_found: { label: "Reel not found", tone: "warn" },
   invalid: { label: "Can't import", tone: "bad" },
   other_account: { label: "Other account", tone: "warn" },
@@ -44,7 +44,7 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
     setBusy(null);
     if (!res?.ok || !json) return setError(json?.error ?? "Couldn't reach the server. Check your connection and try again.");
     if (dryRun) return setItems(json.items);
-    router.push("/dashboard");
+    router.push("/automations");
   }
 
   const ready = items?.filter((i) => i.status === "ready").length ?? 0;
@@ -106,7 +106,7 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
           <span className="step">3</span>Opening DM and public reply
         </h2>
         <p className="small muted" style={{ margin: 0 }}>
-          Instagram allows one DM per comment, so AutoDM first sends this short message with a button. When the person taps
+          Instagram allows one DM per comment, so ReplyHUB first sends this short message with a button. When the person taps
           it, they get the text from your file.
         </p>
         <label className="field">
@@ -130,8 +130,8 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
         </div>
         {o.publicReplyEnabled && (
           <div className="field">
-            <strong className="small">Reply variations</strong>
-            <span className="small muted">One is picked at random each time. Empty boxes are skipped.</span>
+            <strong className="small" style={{ display: "block" }}>Reply variations</strong>
+            <span className="small muted" style={{ display: "block" }}>One is picked at random each time. Empty boxes are skipped.</span>
             <ReplyVariations value={o.publicReplies} onChange={(r) => set("publicReplies", r)} />
           </div>
         )}
@@ -153,7 +153,7 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
         </div>
         <p className="small muted" style={{ margin: 0 }}>
           {o.askToFollow
-            ? "After the tap, AutoDM checks whether the person follows you. Followers get the text from your file right away; everyone else is asked to follow first."
+            ? "After the tap, ReplyHUB checks whether the person follows you. Followers get the text from your file right away; everyone else is asked to follow first."
             : "Off: everyone who taps the button gets the text from your file, whether they follow you or not."}
         </p>
         {o.askToFollow && (
@@ -206,7 +206,7 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
           </h2>
           <p className="small muted" style={{ margin: 0 }}>
             {[
-              count("exists") && `${count("exists")} already in AutoDM`,
+              count("exists") && `${count("exists")} already in ReplyHUB`,
               count("not_found") && `${count("not_found")} not found on Instagram`,
               count("invalid") && `${count("invalid")} can't be imported`,
               count("other_account") && `${count("other_account")} for another account`,
@@ -259,7 +259,7 @@ export function ImportForm({ initial, username }: { initial: ImportOptions; user
             {busy === "check" ? "Checking…" : "Check file"}
           </button>
         )}
-        <button type="button" className="btn" onClick={() => router.push("/dashboard")}>
+        <button type="button" className="btn" onClick={() => router.push("/automations")}>
           Cancel
         </button>
         {fileName && <span className="small muted">{fileName}</span>}
